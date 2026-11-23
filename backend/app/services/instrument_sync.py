@@ -79,25 +79,36 @@ def sync_instruments(data_dir: Path) -> int:
     返回写入的行数。
     """
     all_rows = _fetch_instruments_via_provider()
+    failed_exchanges: list[str] = []
     if all_rows is None:
         # 未命中非 tickflow provider → 走 tickflow 直连
         tf = get_client()
         # 免费接口的限价来自历史行情，不能盖上同步日期当作当日权威价。
         current_limits = tf_client.current_mode() == "api_key"
         all_rows = []
+        ok_exchanges: set[str] = set()
         for ex in _EXCHANGES:
             try:
                 items = tf.exchanges.get_instruments(ex, instrument_type="stock")
-                if items:
-                    all_rows.extend(_flatten_instruments(items, current_limits=current_limits))
-                    logger.info("instruments %s: %d stocks", ex, len(items))
             except Exception as e:
                 logger.warning("get_instruments(%s) failed: %s", ex, e)
+                continue
+            if not items:
+                logger.warning("get_instruments(%s) 返回空，视为失败", ex)
+                continue
+            all_rows.extend(_flatten_instruments(items, current_limits=current_limits))
+            ok_exchanges.add(ex)
+            logger.info("instruments %s: %d stocks", ex, len(items))
+        failed_exchanges = [ex for ex in _EXCHANGES if ex not in ok_exchanges]
 
     if not all_rows:
+        # 全部交易所失败: 保留上一版维表, 绝不写空表
+        logger.warning("instruments 同步未取到任何标的，保留原维表不覆盖")
         return 0
 
     df = pl.DataFrame(all_rows)
+    if failed_exchanges:
+        df = _carry_over_failed_exchanges(df, data_dir, failed_exchanges)
     df = _preserve_instrument_fields(df, data_dir)
     df = df.with_columns(pl.lit(cn_today()).alias("as_of"))
 
@@ -107,6 +118,39 @@ def sync_instruments(data_dir: Path) -> int:
 
     logger.info("instruments synced: %d rows → %s", df.height, out)
     return df.height
+
+
+def _carry_over_failed_exchanges(
+    df: pl.DataFrame, data_dir: Path, failed: list[str]
+) -> pl.DataFrame:
+    """把拉取失败的交易所标的从上一版维表继承过来。
+
+    上游 get_instruments 偶发 503（单个交易所整体不可用），此时当日结果里该所
+    标的会整行缺失。若不继承，写盘后深市/北交所三千多只标的会从维表消失，
+    前端只显示代码没有名称。这里只补新表没有的 symbol，不覆盖当日新数据。
+    """
+    path = data_dir / "instruments" / "instruments.parquet"
+    if not path.exists():
+        logger.warning("instruments %s 拉取失败且无历史维表可继承", "/".join(failed))
+        return df
+    try:
+        existing = pl.read_parquet(path)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("instruments 历史维表读取失败，无法继承 %s: %s", "/".join(failed), e)
+        return df
+    if "exchange" not in existing.columns or existing.is_empty():
+        return df
+    carry = existing.filter(pl.col("exchange").is_in(failed))
+    if carry.is_empty():
+        return df
+    carry = carry.filter(~pl.col("symbol").is_in(df["symbol"].to_list()))
+    if carry.is_empty():
+        return df
+    logger.warning(
+        "instruments %s 拉取失败，已从上一版维表继承 %d 只标的",
+        "/".join(failed), carry.height,
+    )
+    return pl.concat([df, carry], how="diagonal_relaxed")
 
 
 # 股本与静态交易规则字段: 部分行情源的标的维表只有代码/名称/市场/类型。
