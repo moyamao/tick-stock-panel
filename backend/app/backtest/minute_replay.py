@@ -7,6 +7,8 @@
 - 日线侧: T 日的日线条件窗口只含 T-1 及更早的完成态日K — 与实盘盘中行为一致
   (当日成形K不进窗口), 杜绝未来函数;
 - 按交易日精确对日: 缺分钟分区的日子显式跳过, 不做"回退最近分区" (那是实盘语义)。
+- 周期按日决定: 1m 分区缺失但 5m 存在时, 该日降级用 5m 回放 (两者同为原始价
+  口径), 并在 MinuteReplayResult.degraded_days 中逐日披露; 两个周期都缺才跳过。
 """
 
 from __future__ import annotations
@@ -69,15 +71,14 @@ def minute_panel_start(start: date, daily_bars: int) -> date:
 def _trigger_hhmm(value) -> str:
     """从 last_datetime 提取北京时间 "HH:MM" 触发分钟。
 
-    分区 datetime 为 UTC 存储 (tz-aware 或 naive-UTC), 统一折算到北京时区。
+    本地分钟分区 (kline_minute / kline_minute_5m) 的 datetime 是**北京墙钟 naive**
+    (与 intraday_features._naive 同一契约), 因此 naive 值直接取 时:分;
+    只有值真的带时区时才做 astimezone 折算 —— 不能默认给 naive 值贴 UTC,
+    否则 14:39 会被折算成 22:39 (晚 8 小时)。
     """
-    from app.market_time import CN_TZ
+    if hasattr(value, "tzinfo") and getattr(value, "tzinfo", None) is not None:
+        from app.market_time import CN_TZ
 
-    if hasattr(value, "astimezone"):
-        if value.tzinfo is None:
-            from datetime import timezone
-
-            value = value.replace(tzinfo=timezone.utc)
         return value.astimezone(CN_TZ).strftime("%H:%M")
     text = str(value or "")
     if len(text) >= 16 and text[13] == ":":
@@ -108,6 +109,9 @@ class MinuteReplayHit:
 class MinuteReplayResult:
     hits: list[MinuteReplayHit] = field(default_factory=list)
     skipped_days: list[date] = field(default_factory=list)
+    # 用了降级周期回放的交易日 → 实际周期 (如 "5m")。1m 分区缺失时退到 5m,
+    # 信号密度低于 1m (48 根 vs 241 根), 必须在结果里显式披露。
+    degraded_days: dict[date, str] = field(default_factory=dict)
     replayed_days: int = 0
     strategy_matches: int = 0
     buy_limit_up: int = 0
@@ -154,10 +158,13 @@ class MinuteSignalReplayer:
             date_to_window[day] = (window_start, day)
 
         # 逐分区日回放: 只回放 [start, end] 内有分钟分区的交易日。
-        minute_days = repo.list_minute_dates(start, end, "stock")
-        minute_day_set = set(minute_days)
+        # 精度按日决定 —— 1m 优先, 缺 1m 分区时降级读 5m (两者同为原始价口径,
+        # 复权投影一致)。这样 2026-10-08~11-16 的 1m 缺口不会让回测整段失明。
+        day_freq = repo.list_minute_date_freqs(start, end, "stock")
+        minute_days = sorted(day_freq)
         replay_days = [day for day in panel_dates if start <= day <= end]
-        result.skipped_days = [day for day in replay_days if day not in minute_day_set]
+        result.skipped_days = [day for day in replay_days if day not in day_freq]
+        result.degraded_days = {d: f for d, f in day_freq.items() if f != "1m"}
         total = len(minute_days)
         audit_days = evidence.minute_sample_days(minute_days) if evidence is not None else set()
 
@@ -177,7 +184,8 @@ class MinuteSignalReplayer:
                     "date": str(day),
                 })
 
-            history = repo.get_minute_by_dates(universe, [day], "stock")
+            day_freq_today = day_freq.get(day, "1m")
+            history = repo.get_minute_by_dates(universe, [day], "stock", freq=day_freq_today)
             if history.is_empty():
                 result.skipped_days.append(day)
                 continue
@@ -208,7 +216,10 @@ class MinuteSignalReplayer:
 
             context = StrategyDataContext(
                 asset_type="stock",
+                # 契约声明保持 "1m" (minute_filter 策略强制 timeframes == ["1m"]),
+                # 真实 bar 周期放 bar_freq —— 降级日用 5m 时策略可感知窗口时长差异。
                 timeframe="1m",
+                bar_freq=day_freq_today,
                 as_of=day,
                 current=current if not current.is_empty() else None,
                 history=history,
@@ -280,6 +291,12 @@ class MinuteSignalReplayer:
                     score=float(run_result.scores.get(str(symbol), 0.0) or 0.0),
                 ))
 
+        # 逐日读取为空与开场判定可能重复记入同一天, 去重保持口径干净;
+        # 最终被跳过的日子不再算"降级回放", 从 degraded_days 里剔除。
+        if result.skipped_days:
+            result.skipped_days = sorted(set(result.skipped_days))
+            skipped = set(result.skipped_days)
+            result.degraded_days = {d: f for d, f in result.degraded_days.items() if d not in skipped}
         result.elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
         return result
 

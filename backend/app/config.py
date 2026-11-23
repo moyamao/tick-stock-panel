@@ -236,6 +236,12 @@ class Settings(BaseSettings):
     # (均可被环境变量 DATA_DIR 覆盖, pydantic-settings 自动注入)
     data_dir: Path = _user_data_root()
 
+    # 外部历史库 (QDC 全周期 K 线: 2011-01 起全市场日线/分钟线 + 复权因子, 含退市)。
+    # 只读原地挂载, 不搬进 data/ 下的分区存储 —— 45.5 亿行 56GB, 复制一份既费盘又费时;
+    # 上游按年分文件且内部按 symbol 排序, DuckDB 直接读即可命中 row-group 剪枝。
+    # 空串 = 未接入 (所有 qdc_* 视图与插件自动跳过, 不影响启动)。
+    qdc_data_root: str = ""
+
     # tiers.yaml 路径 — frozen: 资源目录内; 非 frozen: 项目根目录
     tiers_yaml: Path = _RESOURCE_ROOT / "tiers.yaml" if _IS_FROZEN else _PROJECT_ROOT / "tiers.yaml"
 

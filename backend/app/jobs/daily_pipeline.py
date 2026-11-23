@@ -575,8 +575,16 @@ def run_now(
                 # "最新日期=今天"会让停机日的快照/缺口永久留存)
                 if override_start_date:
                     index_start = override_start_date
+                elif index_dates:
+                    # 固定回退重叠窗口, 不能直接用「最新日期」当起点:
+                    # 盘中/按需路径 (daily_bootstrap) 会把今天不完整的快照写进分区,
+                    # 使最新日期=今天; 而管道 15:35 跑时 TickFlow 当天日K尚未发布,
+                    # 区间塌缩成 [今天, 今天] 后每批都返回空, 于是永远 0 行、
+                    # 指数日线永久停在按需写入的那几只 —— 自锁。回退 5 天可打破,
+                    # 顺带让停机日缺口在次日自愈 (merge-upsert 幂等, 重复拉取无副作用)。
+                    index_start = _date.fromisoformat(index_dates[-1]) - _td(days=5)
                 else:
-                    index_start = _date.fromisoformat(index_dates[-1]) if index_dates else today - _td(days=365)
+                    index_start = today - _td(days=365)
                 if index_stale_day is not None and index_start > index_stale_day:
                     index_start = index_stale_day
 
@@ -632,8 +640,12 @@ def run_now(
                 ) if etf_dir.exists() else []
                 if override_start_date is not None:
                     etf_start = override_start_date
+                elif etf_dates:
+                    # 同指数: 回退重叠窗口。用「最新日期」当起点时, 管道 15:35 跑
+                    # 只能补到昨天 → ETF 日线永远滞后一天, 且当天失败会留下永久缺口。
+                    etf_start = _date.fromisoformat(etf_dates[-1]) - _td(days=5)
                 else:
-                    etf_start = _date.fromisoformat(etf_dates[-1]) if etf_dates else today - _td(days=365)
+                    etf_start = today - _td(days=365)
                 # 同指数: 完整性修复时把 ETF 起点提前到最早坏日
                 if etf_stale_day is not None and etf_start > etf_stale_day:
                     etf_start = etf_stale_day
@@ -1404,6 +1416,100 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         replace_existing=True,
     )
 
+    # 盘后: 东财 1 分钟增量抓取 (15:45, 日线管道 15:35 之后)
+    #
+    # 为什么不走 Step 2.5 的 provider 抽象: 那条链路要求上游实现 minute 数据集
+    # 的 HTTP 契约 (当前 baostock_min 桥需常驻, 且 IP 已被封)。东财 push2his
+    # 的 klt=1 端点无需鉴权、直接给全市场当天 240 根, 跑一次约 8 分钟, 单独调度
+    # 更省事。与 ~/Library/LaunchAgents/com.mhy.tsp.em_minute_sync.plist 互为
+    # 双保险: 哪个先跑, 另一个靠 --skip-if-exists 自动跳过。
+    #
+    # 硬约束: 东财 1min 无论 lmt/beg/end 怎么传都只返回**当天**, 漏一天即永久
+    # 缺失, 所以 misfire_grace_time 放到 4 小时 (15:45 → 19:45 内仍会补跑)。
+    def _em_minute_sync_job():
+        import subprocess
+        import sys
+
+        root = Path(__file__).resolve().parents[3]
+        script = root / "tools" / "em_minute_sync.py"
+        if not script.exists():
+            logger.warning("em_minute_sync 跳过: 找不到 %s", script)
+            return
+        logger.info("em_minute_sync: start")
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(script), "--skip-if-exists",
+                 "--rate", "12", "--workers", "4"],
+                cwd=str(root), capture_output=True, text=True, timeout=1800,
+            )
+            tail = (proc.stdout or "").strip().splitlines()[-3:]
+            logger.info("em_minute_sync: done rc=%s | %s", proc.returncode, " | ".join(tail))
+            if proc.returncode != 0:
+                logger.warning("em_minute_sync stderr: %s", (proc.stderr or "")[-500:])
+        except subprocess.TimeoutExpired:
+            logger.warning("em_minute_sync 超时 (>30min), 已放弃本轮")
+        except Exception as exc:  # noqa: BLE001 — 软失败, 不阻断调度器
+            logger.warning("em_minute_sync 失败: %s", exc)
+
+    scheduler.add_job(
+        _em_minute_sync_job,
+        # 与 launchd 的 com.mhy.tsp.em_minute_sync.plist 交错, 不要同时刻:
+        # 两边都是 4 并发, 同一分钟起跑 = 8 并发打东财, 2026-11-19 就是这么
+        # 双双被 RemoteDisconnected 掐死的, 当天分区一个字节都没落。
+        # 现由 launchd 15:45 主跑, 这里 16:00 兜底(--skip-if-exists 命中则秒退)。
+        trigger=CronTrigger(day_of_week="mon-fri", hour=16, minute=0,
+                            timezone="Asia/Shanghai"),
+        id="em_minute_sync",
+        misfire_grace_time=14400,
+        replace_existing=True,
+    )
+
+    # ------------------------------------------------------------------
+    # 指数/ETF 日K 兜底补数 (16:30)
+    #
+    # 为什么必须单独调度: 盘后管道固定在 15:35 跑, 而 TickFlow 的**指数**日K
+    # 在此时点尚未发布, 每个批次都返回空。管道原本以「本地最新日期」为起点,
+    # 而 daily_bootstrap 盘中按需写入的今日快照已把最新日期顶到今天, 区间塌缩
+    # 成 [今天, 今天] 后取不到任何数据 —— 指数日线因此长期只剩按需写入的
+    # 那几只(2026-11-18~20 实测仅 8 只), 形成自锁; ETF 同样永远滞后一天。
+    #
+    # 管道侧已改为回退 5 天重叠窗口, 可次日自愈; 本任务再用免费源(东财→新浪)
+    # 把**当天**补齐, 不依赖 TickFlow 的发布时点。新浪日线 15:00 后即更新,
+    # 16:30 起跑, 与 15:45 分钟同步(约 8min)、16:00 兜底互不重叠。
+    def _index_etf_daily_job():
+        import subprocess
+        import sys
+
+        root = Path(__file__).resolve().parents[3]
+        script = root / "tools" / "em_index_etf_daily_sync.py"
+        if not script.exists():
+            logger.warning("index_etf_daily 跳过: 找不到 %s", script)
+            return
+        logger.info("index_etf_daily: start")
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(script), "--asset", "both", "--days", "5",
+                 "--fill-amount"],
+                cwd=str(root), capture_output=True, text=True, timeout=1800,
+            )
+            tail = (proc.stdout or "").strip().splitlines()[-4:]
+            logger.info("index_etf_daily: done rc=%s | %s", proc.returncode, " | ".join(tail))
+            if proc.returncode != 0:
+                logger.warning("index_etf_daily stderr: %s", (proc.stderr or "")[-500:])
+        except subprocess.TimeoutExpired:
+            logger.warning("index_etf_daily 超时 (>30min), 已放弃本轮")
+        except Exception as exc:  # noqa: BLE001 — 软失败, 不阻断调度器
+            logger.warning("index_etf_daily 失败: %s", exc)
+
+    scheduler.add_job(
+        _index_etf_daily_job,
+        trigger=CronTrigger(day_of_week="mon-fri", hour=16, minute=30,
+                            timezone="Asia/Shanghai"),
+        id="index_etf_daily",
+        misfire_grace_time=14400,
+        replace_existing=True,
+    )
+
     # 周期性能力重探: 付费 Key 中途过期/续费无需重启即可被发现。
     # 只热更新 app.state.capabilities(API 端点、盘后管道 _pipeline_then_refresh 均读它);
     # 档位变化记 WARNING, 让「Key 失效」在日志/前端可见, 不再静默按旧档位打 403 端点。
@@ -1445,9 +1551,12 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
                     review_sched["hour"], review_sched["minute"])
 
     scheduler.start()
-    logger.info("scheduler started; instruments@%02d:%02d, pipeline@%02d:%02d, depth@%02d:%02d mon-fri",
+    _jobs = sorted(j.id for j in scheduler.get_jobs())
+    logger.info("scheduler started; instruments@%02d:%02d, pipeline@%02d:%02d, depth@%02d:%02d, "
+                "em_minute_sync@16:00(兜底, launchd 主跑 15:45), index_etf_daily@16:30 mon-fri "
+                "| jobs=%s",
                 inst_sched["hour"], inst_sched["minute"], sched["hour"], sched["minute"],
-                depth_sched["hour"], depth_sched["minute"])
+                depth_sched["hour"], depth_sched["minute"], _jobs)
     return scheduler
 
 

@@ -10,6 +10,16 @@
 
 set -euo pipefail
 
+# 运行方式探测 ────────────────────────────────────────────────────────────
+# launchd (com.mhy.tsp.platform, KeepAlive=true) 直接 exec 本脚本, 所以父进程是
+# PID 1; 同时 launchd 会给托管的 job 注入 XPC_SERVICE_NAME。两者任一命中即视为托管。
+# 托管模式必须额外做健康探测: launchd 只认「主进程还活着」, 它不知道里面的 vite
+# 已经死了 —— 那正是「后端 API 通、面板打不开」的成因。
+LAUNCHD_MANAGED=0
+if [ "${PPID:-0}" -eq 1 ] || [ -n "${XPC_SERVICE_NAME:-}" ]; then
+  LAUNCHD_MANAGED=1
+fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BACKEND_DIR="$ROOT/backend"
 FRONTEND_DIR="$ROOT/frontend"
@@ -248,11 +258,85 @@ PIDS+=("$!")
 ) &
 PIDS+=("$!")
 
-# 等任一退出(bash 4.3+)或全部退出(老 bash)
-if wait -n 2>/dev/null; then
+# ===== 5. 生命周期守护 =====
+# 原来的写法是 `if wait -n; then cleanup; else wait; fi`，这里有两个必须修掉的坑:
+#   1) macOS /bin/bash 是 3.2.57，没有 `wait -n` (4.3+ 才有)。它会报 invalid option
+#      并返回 127，于是 if 判假、走 else 的 `wait`，等于「等两端都退出」。
+#      结果: 前端被 kill -9 后脚本仍卡在 wait 里不退出，launchd 看到主进程健在
+#      就不会重启 —— 面板永久打不开，而后端 API 一直是通 200 的。这就是现场。
+#   2) 即使有 wait -n，`wait -n` 的返回值是「第一个退出的作业的退出状态」。
+#      子进程被信号杀掉时返回 137，非 0 同样会让 if 判假，退化成 wait 全部。
+#      想判断「是不是有进程结束了」不能用退出码，只能靠轮询存活。
+# 所以统一改成显式判断，不再依赖 wait -n 的语义。
+
+probe_ok() {
+  curl -sf -m 5 -o /dev/null "$1" >/dev/null 2>&1
+}
+
+if [ "$LAUNCHD_MANAGED" = "1" ]; then
+  info "运行方式: launchd 托管 — 启用健康探测 (前端 $FRONTEND_PORT / 后端 $BACKEND_PORT)"
+  info "宽限 ${HEALTH_GRACE:-60}s, 每 ${HEALTH_INTERVAL:-15}s 探一次, 连续 ${HEALTH_MAX_FAIL:-3} 次失败则退出以触发重启"
+
+  # 启动宽限: vite 冷启动、uvicorn 能力探测(约 7s)都要时间, 立即探测会误判
+  sleep "${HEALTH_GRACE:-60}"
+
+  fail_backend=0
+  fail_frontend=0
+  while true; do
+    if probe_ok "http://127.0.0.1:$BACKEND_PORT/api/strategies"; then
+      if [ "$fail_backend" -gt 0 ]; then
+        ok "后端已恢复"
+      fi
+      fail_backend=0
+    else
+      fail_backend=$((fail_backend + 1))
+      warn "后端探测失败 $fail_backend/${HEALTH_MAX_FAIL:-3}"
+    fi
+
+    if probe_ok "http://127.0.0.1:$FRONTEND_PORT/"; then
+      if [ "$fail_frontend" -gt 0 ]; then
+        ok "前端已恢复"
+      fi
+      fail_frontend=0
+    else
+      fail_frontend=$((fail_frontend + 1))
+      warn "前端探测失败 $fail_frontend/${HEALTH_MAX_FAIL:-3}"
+    fi
+
+    if [ "$fail_backend" -ge "${HEALTH_MAX_FAIL:-3}" ] || \
+       [ "$fail_frontend" -ge "${HEALTH_MAX_FAIL:-3}" ]; then
+      err "服务不健康, 主动退出以便 launchd 拉起新实例"
+      cleanup
+    fi
+
+    sleep "${HEALTH_INTERVAL:-15}"
+  done
+fi
+
+# 手动在终端跑: 任一进程结束就带走另一个 (Ctrl-C 走 trap)。
+# bash 3.2 没有 wait -n，用轮询存活代替。
+_bash_has_wait_n=0
+if [ "${BASH_VERSINFO[0]:-0}" -gt 4 ] || \
+   { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -ge 3 ]; }; then
+  _bash_has_wait_n=1
+fi
+
+if [ "$_bash_has_wait_n" = "1" ]; then
+  wait -n 2>/dev/null || true
   warn "其中一个进程退出,正在关闭另一个..."
   cleanup
 else
-  # 老 bash 没有 wait -n,退化为 wait 全部
-  wait
+  while true; do
+    _alive=0
+    for _pid in "${PIDS[@]:-}"; do
+      if [ -n "$_pid" ] && kill -0 "$_pid" 2>/dev/null; then
+        _alive=$((_alive + 1))
+      fi
+    done
+    if [ "$_alive" -lt "${#PIDS[@]}" ]; then
+      warn "有进程退出($_alive/${#PIDS[@]} 存活),正在关闭其余..."
+      cleanup
+    fi
+    sleep 3
+  done
 fi

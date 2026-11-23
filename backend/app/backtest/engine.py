@@ -1932,33 +1932,46 @@ class BacktestEngine:
         date_objs = [_date.fromisoformat(s) for s in sorted_date_strs]
 
         cache: dict = {}
+        # 精度按日决定: 1m 优先, 缺 1m 分区时降级读 5m —— 与分钟回放同口径,
+        # 避免 1m 缺口期成交价整段退化为日K（日K口径会丢失盘中穿越与 VWAP）。
+        try:
+            day_freq = repo.list_minute_date_freqs(date_objs[0], date_objs[-1], asset_type)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("minute fill freq probe failed, fallback to 1m: %s", e)
+            day_freq = {}
         # 分批读取: 每批 50 个交易日, 处理完拼进 cache, 避免单批过大。
         BATCH = 50
         numeric_cols = BacktestEngine._MINUTE_NUMERIC_COLS
         for i in range(0, len(date_objs), BATCH):
             batch = date_objs[i:i + BATCH]
-            try:
-                df = repo.get_minute_by_dates(symbols, batch, asset_type=asset_type)
-            except Exception as e:  # noqa: BLE001
-                logger.warning("minute fill data load failed (batch %d-%d): %s", i, i + len(batch), e)
-                continue
-            if df.is_empty():
-                continue
-            if evidence is not None:
-                evidence.record_frame(f"minute_fill/{asset_type}/{batch[0]}/{batch[-1]}", df)
-            # 按 (symbol, 日期) 分组, 每组转紧凑 float64 数组存入 cache
-            df = df.sort(["symbol", "datetime"]).with_columns(
-                pl.col("datetime").dt.strftime("%Y-%m-%d").alias("_d_str")
-            )
-            for sub in df.partition_by(["symbol", "_d_str"], as_dict=False):
-                if sub.is_empty():
+            groups: dict[str, list] = {}
+            for day in batch:
+                groups.setdefault(day_freq.get(day, "1m"), []).append(day)
+            for freq, freq_days in groups.items():
+                try:
+                    df = repo.get_minute_by_dates(symbols, freq_days, asset_type=asset_type, freq=freq)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("minute fill data load failed (%s, batch %d-%d): %s",
+                                   freq, i, i + len(batch), e)
                     continue
-                sym = sub["symbol"][0]
-                d_str = sub["_d_str"][0]
-                cols = [c for c in numeric_cols if c in sub.columns]
-                cache[(sym, d_str)] = sub.select(
-                    [pl.col(c).cast(pl.Float64) for c in cols]
-                ).to_numpy()
+                if df.is_empty():
+                    continue
+                if evidence is not None:
+                    evidence.record_frame(
+                        f"minute_fill/{asset_type}/{freq}/{freq_days[0]}/{freq_days[-1]}", df)
+                # 按 (symbol, 日期) 分组, 每组转紧凑 float64 数组存入 cache
+                df = df.sort(["symbol", "datetime"]).with_columns(
+                    pl.col("datetime").dt.strftime("%Y-%m-%d").alias("_d_str")
+                )
+                for sub in df.partition_by(["symbol", "_d_str"], as_dict=False):
+                    if sub.is_empty():
+                        continue
+                    sym = sub["symbol"][0]
+                    d_str = sub["_d_str"][0]
+                    cols = [c for c in numeric_cols if c in sub.columns]
+                    cache[(sym, d_str)] = sub.select(
+                        [pl.col(c).cast(pl.Float64) for c in cols]
+                    ).to_numpy()
         return cache
 
     def simulate_portfolio(

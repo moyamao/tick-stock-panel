@@ -1,0 +1,16 @@
+# 东财 1 分钟 K 线 — 进程内插件 (无独立进程/无端口)
+#
+# 为什么需要它: baostock 只给 5 分钟且不支持 1 分钟; TickFlow 免费档无分钟权限
+# (SDK 明确提示需完整服务); tdxquant key 无效。东财 klt=1 是唯一免费且盘中
+# 可取当日 1 分钟数据的源。
+#
+# 粒度: 原生 1 分钟 240 根/日, 与 kline_minute 隐含粒度一致 (FULL_DAY_BARS=240)。
+# 口径: 不复权原始价 + volume 手 + amount 元, 符合 TSP "raw OHLC + adj_factor" 契约。
+# 边界: 东财 1 分钟只能取当日; 历史分钟由本地 parquet (em_minute_sync) 提供。
+name: em_minute
+display_name: "东财分钟"
+runtime: none
+entry: app.plugins.em_minute.provider:EmMinuteProvider
+check: app.plugins.em_minute.provider:availability
+datasets: [minute]
+description: "东方财富分钟K线接口。盘中可取当日 1 分钟 240 根(不复权原始价、量单位手), 覆盖沪深主板/创业板/科创板/北交所。免费无需 Key; 历史分钟仅到当日, 更长历史走本地落盘数据。"

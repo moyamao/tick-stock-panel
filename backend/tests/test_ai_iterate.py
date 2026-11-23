@@ -309,12 +309,21 @@ def test_iterate_full_flow(monkeypatch, successful_backtest):
 
 
 def test_iterate_validation_failure_breaks(monkeypatch, successful_backtest):
-    """改进版校验失败 -> 记录 error 并 break, 不落盘坏代码。"""
+    """模型只给片段/说明 (缺 META 或入口) -> 记为「本轮未采用」并 break, 不落盘坏代码。
+
+    这类错误码表示「没交出完整文件」而不是「代码被改坏」, 草稿本身仍有效,
+    所以措辞不能报成「校验失败」误导用户。
+    """
     call_log: list = []
 
     class BadGen(FakeGenerator):
         def validate_code(self, code):
-            return {"code": code, "meta": {}, "valid": False, "error": "找不到策略入口函数 filter()"}
+            return {
+                "code": code,
+                "meta": {},
+                "valid": False,
+                "error": "解析META失败: 找不到 META 字典",
+            }
 
     monkeypatch.setattr(it, "AIStrategyGenerator", BadGen)
     monkeypatch.setattr(it, "generate_ai_text_with_tools", _fake_tool_loop(call_log))
@@ -325,8 +334,37 @@ def test_iterate_validation_failure_breaks(monkeypatch, successful_backtest):
             AIStrategyIterator(max_rounds=2).iterate("p", engine=engine, data_dir=tmp)
         )
     assert len(result["rounds"]) == 1
-    assert "校验失败" in result["rounds"][0]["change_summary"]
+    summary = result["rounds"][0]["change_summary"]
+    assert "未输出完整策略文件" in summary
+    assert "校验失败" not in summary
     assert engine.reloads == 1  # 只有 v1 落盘
+
+
+def test_iterate_real_validation_error_still_reported(monkeypatch, successful_backtest):
+    """真把代码改坏了 (语法错误等) -> 仍然如实报「校验失败」, 不能被上一分支吞掉。"""
+    call_log: list = []
+
+    class BrokenGen(FakeGenerator):
+        def validate_code(self, code):
+            return {
+                "code": code,
+                "meta": {},
+                "valid": False,
+                "error": "Python 语法错误: invalid syntax",
+            }
+
+    monkeypatch.setattr(it, "AIStrategyGenerator", BrokenGen)
+    monkeypatch.setattr(it, "generate_ai_text_with_tools", _fake_tool_loop(call_log))
+
+    engine = _FakeEngine()
+    with tempfile.TemporaryDirectory() as tmp:
+        result = asyncio.run(
+            AIStrategyIterator(max_rounds=2).iterate("p", engine=engine, data_dir=tmp)
+        )
+    assert len(result["rounds"]) == 1
+    assert "校验失败" in result["rounds"][0]["change_summary"]
+    assert "Python 语法错误" in result["rounds"][0]["change_summary"]
+    assert engine.reloads == 1
 
 
 def test_iterate_final_backtest_appended(monkeypatch, successful_backtest):

@@ -20,6 +20,16 @@ from app.strategy.ai_generator import AIStrategyGenerator, _SYSTEM_PREFIX, find_
 # (1 次发起 run_backtest, 1 次读结果产出改进版), 留少量检索/换参余量。
 _CYCLE_TOOL_BUDGET = 4
 
+# 「模型没交出完整文件」的校验错误特征 —— 与「模型交出来的代码有错」要区分开。
+# 前者只是格式没遵守(只贴了片段或说明), 当前草稿依然有效, 不该报成校验失败;
+# 后者(语法错误/字段不合规)才是真的改坏了, 必须如实报错。
+_MISSING_FULL_FILE_ERRORS = (
+    "解析META失败:",
+    "找不到策略入口函数 filter() 或 filter_history()",
+    "找不到 Matrix 策略入口 MATRIX_STRATEGY",
+    "分钟策略必须只定义 filter_minute_history() 入口",
+)
+
 _ITERATION_SUFFIX = """
 
 --- 工具使用与迭代纪律 ---
@@ -35,7 +45,10 @@ _ITERATION_SUFFIX = """
 2. 一次只改一个主题 (先修一个短板), 改动依据必须来自回测指标或目录检索结果, 不凭想象调参。
 3. run_backtest 是只读操作, 不修改策略文件; 你只能输出改进后的完整策略代码。
 4. 输出改进版前用一行说明改了什么、预期哪些指标变化; 若已无明显改进空间, 原样输出当前代码。
-5. 最终只输出完整策略 Python 文件 (用 ```python 代码块包裹)。
+5. 最终回复必须是一个 ```python 代码块, 内容是从 META 开始的**完整策略文件**:
+   必须同时包含 META 字典、全部模块常量、以及 filter() / filter_history() 入口。
+   禁止只贴改动片段、diff、伪代码或纯文字说明 —— 解析器只看代码块, 缺 META 会直接判为无效。
+   如果没有改进空间, 也要把当前代码原样完整输出一遍, 不要用「保持不变」之类的文字代替代码。
 """
 
 
@@ -98,10 +111,17 @@ class AIStrategyIterator:
             final_text = _last_assistant_content(full)
             improved = generator.validate_code(final_text)
             if not improved.get("valid"):
+                err_text = str(improved.get("error") or "")
+                if err_text.startswith(_MISSING_FULL_FILE_ERRORS):
+                    # 模型只回了文字说明或改动片段, 没按格式交出完整文件。
+                    # 这不是「代码被改坏」, 当前草稿仍然有效并已回测, 如实说明即可。
+                    summary = "模型未输出完整策略文件（仅说明或片段），本轮未采用，保留当前版本"
+                else:
+                    summary = f"改进版校验失败: {err_text}"
                 rounds.append({
                     "round": round_no,
                     **evidence,
-                    "change_summary": f"改进版校验失败: {improved.get('error')}",
+                    "change_summary": summary,
                 })
                 final_backtested = True  # final 仍是 current_code, 已被本轮回测
                 break

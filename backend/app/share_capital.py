@@ -1,6 +1,6 @@
 """历史股本解析。
 
-财务股本按公告日可用，历史缺失时回退 instruments 最新流通股本。
+股本按**变动日**生效。历史缺失时才回退到 instruments 的最新流通股本。
 """
 from __future__ import annotations
 
@@ -32,8 +32,16 @@ def apply_historical_float_shares(
 ) -> pl.DataFrame:
     """为行情行解析有效流通股本。
 
-    当日保留 rows.float_shares；历史日期使用公告日不晚于交易日的最新股本，
-    找不到历史记录时继续使用 rows.float_shares。
+    使用「变动日不晚于交易日」的最新一条股本记录；没有任何历史记录时才用
+    `rows.float_shares`（instruments 快照）。
+
+    为什么当天行也走历史表（2026-11 修改）:
+        原来对 `date == today` 特判用 `rows.float_shares`, 理由是「当日实时行情
+        配 instruments 刚拉的最新股本」。但 instruments 由日更管道在**早间**抓取,
+        而东财 F10 的股本变动常在盘中/盘后才更新 —— 于是「送转股上市 / 首发限售
+        解禁 / 定增上市」当天的换手率会按**变更前**的股本算, 偏大几倍, 且写进
+        parquet 后永久留存。实测 2026-11-20 当天有 31 只受影响(10 只偏差>20%)。
+        股本表按变动日打点、每天收盘后同步, 比单次快照可靠, 因此统一走历史表。
     """
     required = {"symbol", "date", "float_shares"}
     if (
@@ -92,12 +100,7 @@ def apply_historical_float_shares(
             check_sortedness=False,
         )
         .with_columns(
-            pl.when(pl.col("_share_trade_date") == pl.lit(today))
-            .then(pl.col("float_shares"))
-            .otherwise(
-                pl.coalesce("_historical_float_shares", "float_shares")
-            )
-            .alias("float_shares")
+            pl.coalesce("_historical_float_shares", "float_shares").alias("float_shares")
         )
         .sort("_share_row_order")
     )

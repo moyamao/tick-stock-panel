@@ -113,13 +113,16 @@ def _daily_panel(days: list[date], symbols: list[str]) -> pl.DataFrame:
 
 
 def _minute_frame(day: date, bars: list[tuple[str, str, float]]) -> pl.DataFrame:
-    """bars: (symbol, "HH:MM"(北京), close)。分区 datetime 为 naive-UTC 存储 (北京 - 8h)。"""
+    """bars: (symbol, "HH:MM"(北京), close)。
+
+    分区 datetime 与生产一致: **北京墙钟 naive** (不做 UTC 平移)。
+    """
     rows = []
     for sym, hm, close in bars:
         local = datetime(day.year, day.month, day.day, int(hm[:2]), int(hm[3:]))
         rows.append({
             "symbol": sym,
-            "datetime": local - timedelta(hours=8),
+            "datetime": local,
             "open": close - 0.01,
             "high": close + 0.01,
             "low": close - 0.02,
@@ -139,10 +142,15 @@ class _FakeMinuteRepo:
         self.minute_frames = minute_frames
         self.store = None
 
-    def list_minute_dates(self, start, end, asset_type="stock"):
+    def list_minute_dates(self, start, end, asset_type="stock", freq="1m"):
         return sorted(d for d in self.minute_frames if start <= d <= end)
 
-    def get_minute_by_dates(self, symbols, dates, asset_type="stock"):
+    def list_minute_date_freqs(self, start, end, asset_type="stock", freqs=("1m", "5m")):
+        # 合成用例只有一档周期: 全部按 freqs[0] (1m) 标注。
+        freq = freqs[0] if freqs else "1m"
+        return {d: freq for d in self.minute_frames if start <= d <= end}
+
+    def get_minute_by_dates(self, symbols, dates, asset_type="stock", freq="1m"):
         frames = [self.minute_frames[d] for d in dates if d in self.minute_frames]
         if not frames:
             return pl.DataFrame(

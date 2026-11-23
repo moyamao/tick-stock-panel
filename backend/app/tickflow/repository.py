@@ -26,6 +26,7 @@ from pathlib import Path
 import duckdb
 import polars as pl
 
+from app import qdc_store
 from app.config import settings
 from app.enriched_generation import (
     EnrichedGenerationSnapshot,
@@ -49,6 +50,19 @@ logger = logging.getLogger(__name__)
 # 为空, K 线接口逐请求现算指标。仅 warmup 线程用, 同步/懒加载路径单次。
 _ENRICHED_WARMUP_MAX_ATTEMPTS = 3
 _ENRICHED_WARMUP_PUBLISH_WAIT_SECONDS = 5.0
+
+# 分钟K周期 → 分区目录名。1m 为默认精度; 5m 由 rollup_5m_from_1m 从 1m 聚合而来,
+# 在 1m 分区缺失时作为降级读取源 (回测缺口自愈)。15m/30m/60m 目前未落盘,
+# 保留登记以便后续生成后无需改读取层。
+_MINUTE_FREQ_DIRS: dict[str, str] = {
+    "1m": "kline_minute",
+    "5m": "kline_minute_5m",
+    "15m": "kline_minute_15m",
+    "30m": "kline_minute_30m",
+    "60m": "kline_minute_60m",
+}
+# 分钟回测的降级优先序: 先 1m, 缺则退 5m (两者的 .raw_basis 口径一致)。
+MINUTE_FREQ_FALLBACK: tuple[str, ...] = ("1m", "5m")
 
 
 def replace_with_retry(src: Path, dst: Path, *, attempts: int = 10, delay_s: float = 0.5) -> None:
@@ -218,6 +232,9 @@ class DataStore:
             f"""CREATE OR REPLACE VIEW depth5 AS
                 SELECT * FROM read_parquet('{d}/depth5/**/*.parquet', union_by_name=true)""",
         ]
+        # 外部历史库 (QDC 15 年全周期) 只读视图 — 未配置 qdc_data_root 时返回空, 零开销。
+        # 只挂视图, 不并入 kline_daily/kline_minute, 写入链路与 enriched 完全不受影响。
+        statements.extend(qdc_store.view_statements().values())
         for sql in statements:
             try:
                 with startup_phase(logger, f"DuckDB view {sql.split()[4]}"):
@@ -1778,6 +1795,12 @@ class KlineRepository:
         """按资产类型选择分钟K parquet glob。ETF 分钟数据独立存储于 kline_etf_minute。"""
         return self._etf_minute_glob if asset_type == "etf" else self._minute_glob
 
+    def _minute_dir_for(self, asset_type: str, freq: str = "1m") -> Path:
+        """分钟K分区目录。ETF 只有 1m 一套目录, 忽略 freq。"""
+        if asset_type == "etf":
+            return self.store.data_dir / "kline_etf_minute"
+        return self.store.data_dir / _MINUTE_FREQ_DIRS.get(freq, "kline_minute")
+
     def _maybe_adjust_minute(self, df: pl.DataFrame, asset_type: str) -> pl.DataFrame:
         """原始基准标记开启时应用读取时复权投影 (services/minute_adjust 三层架构)。
 
@@ -1888,6 +1911,7 @@ class KlineRepository:
         symbols: list[str],
         dates: list[date],
         asset_type: str = "stock",
+        freq: str = "1m",
     ) -> pl.DataFrame:
         """按日期列表精确读取分钟K分区文件 (分钟K精确回测用)。
 
@@ -1896,18 +1920,21 @@ class KlineRepository:
         对应的分区文件 (date=YYYY-MM-DD/part.parquet), 内存与回测区间长度解耦,
         只随触发日数量增长。
 
+        freq: "1m"(默认) / "5m" 等, 决定读哪个周期的分区目录。缺 1m 分区时调用方
+        可传 "5m" 走降级源 —— 两者都是原始价口径 (.raw_basis), 复权投影一致。
+
         缺失的日期分区直接跳过 (该日无分钟K数据)。
         返回列: symbol, datetime, open, high, low, close, volume, amount。
         """
         if not symbols or not dates:
             return pl.DataFrame()
-        base = self._etf_minute_glob.rsplit("/", 2)[0] if asset_type == "etf" else self._minute_glob.rsplit("/", 2)[0]
+        base = self._minute_dir_for(asset_type, freq)
         # 收集存在的分区文件路径, 避免对不存在的文件 scan 报错
         parts: list[str] = []
         for d in dates:
-            p = f"{base}/date={d.isoformat()}/part.parquet"
-            if Path(p).exists():
-                parts.append(p)
+            p = base / f"date={d.isoformat()}" / "part.parquet"
+            if p.exists():
+                parts.append(str(p))
         if not parts:
             return pl.DataFrame()
         try:
@@ -2142,14 +2169,22 @@ class KlineRepository:
             return None
         return None
 
-    def list_minute_dates(self, start: date, end: date, asset_type: str = "stock") -> list[date]:
+    def list_minute_dates(
+        self,
+        start: date,
+        end: date,
+        asset_type: str = "stock",
+        freq: str = "1m",
+    ) -> list[date]:
         """枚举 [start, end] 内存在的分钟K分区日 (目录名直读, 零 parquet 扫描)。
 
         分钟回测按交易日精确对日: 缺分区的日子由调用方显式跳过,
         不做"回退最近分区" (那是实盘策略的语义, 回放会串日)。
+
+        freq: 读取哪个周期的分区目录 (默认 1m)。需要跨周期降级请用
+        list_minute_date_freqs。
         """
-        dirname = "kline_minute" if asset_type == "stock" else f"kline_{asset_type}_minute"
-        minute_dir = self.store.data_dir / dirname
+        minute_dir = self._minute_dir_for(asset_type, freq)
         if not minute_dir.exists():
             return []
         out: list[date] = []
@@ -2163,6 +2198,27 @@ class KlineRepository:
             if start <= day <= end:
                 out.append(day)
         out.sort()
+        return out
+
+    def list_minute_date_freqs(
+        self,
+        start: date,
+        end: date,
+        asset_type: str = "stock",
+        freqs: tuple[str, ...] = MINUTE_FREQ_FALLBACK,
+    ) -> dict[date, str]:
+        """枚举 [start, end] 内有分钟分区的交易日, 并给出该日可用的最高精度周期。
+
+        freqs 是精度优先序 (默认 ("1m", "5m")): 同一日先看 1m 分区是否存在,
+        缺则退到 5m。返回 {交易日: freq}, 供回测逐日按对应周期读取 ——
+        1m 缺口期 (2026-10-08~11-16) 因此不再被整段跳过。
+
+        目录名直读, 逐个 freq 列出一次目录, 无 parquet 扫描。
+        """
+        out: dict[date, str] = {}
+        for freq in freqs:
+            for day in self.list_minute_dates(start, end, asset_type, freq):
+                out.setdefault(day, freq)
         return out
 
     def latest_daily_date(self) -> date | None:
@@ -2579,6 +2635,8 @@ class KlineRepository:
         with self._ddl_lock:
             cursor = self._new_cursor()
             try:
+                # 外部历史库视图随后重建 (外部目录是只读的, 只需重挂一次)
+                qdc_store.register_views(cursor, log_prefix="qdc rebuild")
                 self.store._register_unified_views(cursor)
             finally:
                 cursor.close()

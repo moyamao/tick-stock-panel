@@ -2165,7 +2165,8 @@ class StrategyBacktestService:
         if config.exit_fill == "signal_next_minute":
             return _err("分钟策略回测暂不支持「信号触发卖出」离场口径")
 
-        minute_days = self.engine.repo.list_minute_dates(config.start, config.end, "stock")
+        minute_day_freq = self.engine.repo.list_minute_date_freqs(config.start, config.end, "stock")
+        minute_days = sorted(minute_day_freq)
         if not minute_days:
             earliest = self.engine.repo.earliest_minute_date()
             hint = f"本地分钟K最早到 {earliest}, " if earliest else "本地无分钟K数据, "
@@ -2224,10 +2225,12 @@ class StrategyBacktestService:
                 elapsed_ms=round((time.perf_counter() - t0) * 1000, 1),
             )
         if not replay.hits:
-            skipped_hint = (
-                f" (区间内 {len(replay.skipped_days)} 个交易日缺分钟K分区被跳过)"
-                if replay.skipped_days else ""
-            )
+            hints = []
+            if replay.skipped_days:
+                hints.append(f"区间内 {len(replay.skipped_days)} 个交易日缺分钟K分区被跳过")
+            if replay.degraded_days:
+                hints.append(f"{len(replay.degraded_days)} 个交易日 1m 缺失、已降级用 5m 回放")
+            skipped_hint = f" ({'; '.join(hints)})" if hints else ""
             return _err("在指定区间内未产生买入信号" + skipped_hint)
 
         # 日频信号网格: 正式区间面板 → time x asset 矩阵, 命中格写入入场价覆盖。
@@ -2368,6 +2371,10 @@ class StrategyBacktestService:
             "replayed_days": replay.replayed_days,
             "skipped_days": [str(day) for day in replay.skipped_days[:50]],
             "skipped_day_count": len(replay.skipped_days),
+            # 1m 缺失期降级到 5m 回放的交易日: 信号密度低于 1m, 结果需按此打折解读。
+            "degraded_day_count": len(replay.degraded_days),
+            "degraded_days": [str(d) for d in sorted(replay.degraded_days)[:50]],
+            "degraded_freq": sorted(set(replay.degraded_days.values())),
             "dropped_axis_hits": dropped_axis_hits,
         }
 

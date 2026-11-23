@@ -1,0 +1,23 @@
+# QDC 全周期历史库 — 进程内插件 (无独立进程/无端口)
+#
+# 数据: 2011-01 ~ 2026-09 全市场 A 股 (含退市) 日线/1/5/15/30/60 分钟 + 后复权因子,
+#       59.8GB / 45.5 亿行, 放在项目外的只读目录 (settings.qdc_data_root)。
+#
+# 为什么用插件而不是搬进 data/: 见 backend/app/qdc_store.py 顶部说明 ——
+# 原地挂载零拷贝, 靠 parquet row-group 统计剪枝, 单只 15 年 1 分钟 0.4s。
+#
+# 口径: 不复权原始价 (与 TSP "raw OHLC + adj_factor" 契约一致);
+#       volume 上游「股」→ TSP「手」(÷100); 1 分钟按 TSP 240 根契约把 09:30
+#       集合竞价根并入 09:31 根。
+name: qdc_hist
+display_name: "QDC 历史库"
+runtime: none
+entry: app.plugins.qdc_hist.provider:QdcHistProvider
+check: app.plugins.qdc_hist.provider:availability
+datasets: [daily, adj_factor, minute]
+description: "本地 15 年 A 股全周期历史库 (2011-01 起, 含退市)。日线 / 1·5·15·30·60 分钟 / 后复权因子, 只读原地挂载不占额外磁盘。补历史缺口、长周期回测用。"
+usage_notes:
+  - "覆盖 2011-01-04 ~ 2026-09-30, 5942 只标的(含已退市, 回测无幸存者偏差)"
+  - "只覆盖 A 股个股; 指数 / ETF / 实时行情不在本库范围"
+  - "分钟线为不复权原始价, 前复权请叠加复权因子"
+  - "⚠ 数据止于 2026-09-30: 只适合补历史, 日常增量请保持 TickFlow / fuyao, 补完切回"

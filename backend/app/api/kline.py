@@ -912,11 +912,11 @@ def get_minute_batch(request: Request, body: dict):
         elif not df_etf.is_empty():
             df_local = pl.concat([df_local, df_etf], how="diagonal_relaxed")
 
-    # 期望条数 (盘中按当前时刻估算, 盘后 240)
+    # 期望条数 (盘中按当前时刻估算, 盘后 241 = 09:30 竞价根 + 240 连续竞价)
     now = cn_now()
     h, m = now.hour, now.minute
     if trade_date != cn_today():
-        expected = 240
+        expected = 241
     elif h < 9 or (h == 9 and m < 30):
         expected = 0
     elif h < 11 or (h == 11 and m <= 30):
@@ -926,7 +926,7 @@ def get_minute_batch(request: Request, body: dict):
     elif h < 15:
         expected = 120 + (h - 13) * 60 + m
     else:
-        expected = 240
+        expected = 241
 
     # 本地状态分类 (补拉已改为取到即落盘, 完整性判定随之收紧):
     # - fresh:  根数 >= 期望-2 (时间边界容差), 直接用本地。原 0.9 比例阈值会让
@@ -1159,7 +1159,7 @@ def get_minute(
 ):
     """读取某只股票某天的分钟 K 线。
 
-    - 本地有完整数据(240条) → 直接返回
+    - 本地有完整数据(241条) → 直接返回
     - 本地无数据或不完整 → 从有效分钟数据源实时拉取返回(不写入)
     - 自定义源失败时, 仅具备 TickFlow 单股分钟能力才回退 TickFlow
     - live=true 且当日连续竞价时段 → 跳过本地优先直接实时拉取:
@@ -1253,8 +1253,9 @@ def get_minute(
 
     df = repo.get_minute(symbol, trade_date, asset_type=asset_type)
 
-    # 完整交易日应有 240 条分钟K；如果是今天(盘中)，期望条数按已交易分钟估算
-    expected = 240
+    # 完整交易日应有 241 条分钟K（09:30 竞价根 + 240 连续竞价）；
+    # 如果是今天(盘中)，期望条数按已交易分钟估算（容差 2 根覆盖竞价根偏差）
+    expected = 241
     today = cn_today()
     if trade_date == today:
         now = cn_now()
@@ -1268,7 +1269,7 @@ def get_minute(
         elif h < 15:
             expected = 120 + (h - 13) * 60 + m
         else:
-            expected = 240
+            expected = 241
 
     is_complete = not df.is_empty() and len(df) >= expected * 0.9  # 允许 10% 容差
 

@@ -22,6 +22,7 @@ import numpy as np
 import polars as pl
 
 from app.config import settings
+from app.strategy.intraday_features import freq_to_minutes
 from app.strategy.scoring import (
     SCORING_DIRECTION_LOW,
     effective_scoring,
@@ -160,6 +161,11 @@ class StrategyDataContext:
     # 仅 1m 分支: 策略声明 META["daily_history_bars"] 时注入的日线 enriched 窗口,
     # 供分钟策略叠加日线维度条件 (如 N 日内涨停过); 未声明时为 None。
     daily_history: pl.DataFrame | None = None
+    # 分钟K实际落盘周期。timeframe 是策略契约声明 (minute_filter 恒为 "1m"),
+    # 本字段才是本次数据真实的 bar 周期: 1m 分区缺失时回测会降级用 5m,
+    # 此时 bar_freq="5m" —— 策略若依赖 bar 数量窗口 (如「近 30 根 MACD」),
+    # 可据此判断窗口覆盖的真实时长; 不读该项的存量策略行为完全不变。
+    bar_freq: str = "1m"
     market: Any | None = None
     cache_key: str | None = None
     # enriched 数据换代号 (repo.get_matrix_data_generation, 详见 enriched_generation):
@@ -1027,8 +1033,12 @@ class StrategyEngine:
                     exit_signal_hits=exit_signal_hits,
                 )
             # 盘中信号列注入(csgi_): 实盘扫描与分钟回测共用本路径 — 与监控评估
-            # 同一特征构造器, 单点注入保证三处口径一致。
-            history = self._inject_intraday_signal_columns(history)
+            # 同一特征构造器, 单点注入保证三处口径一致。bar_minutes 让 5m 降级
+            # 回放日的特征窗口按分钟折算, 而不是退化成"5 分钟放量比"。
+            history = self._inject_intraday_signal_columns(
+                history,
+                bar_minutes=freq_to_minutes(getattr(context, "bar_freq", "1m")),
+            )
             missing_csgi = [
                 name for name in s.required_features
                 if name.startswith("csgi_") and name not in history.columns
@@ -1872,11 +1882,16 @@ class StrategyEngine:
                 return d.parent.parent
         return None
 
-    def _inject_intraday_signal_columns(self, minute_df: pl.DataFrame) -> pl.DataFrame:
+    def _inject_intraday_signal_columns(
+        self,
+        minute_df: pl.DataFrame,
+        bar_minutes: float = 1.0,
+    ) -> pl.DataFrame:
         """向当日分钟K帧注入自定义盘中信号列(csgi_, 当日条件上升沿)。
 
         单点注入: 实盘分钟扫描与分钟回测 worker 共用本方法, 特征计算与
         监控评估同源(intraday_features), 保证口径一致。无定义/帧为空时原样返回。
+        bar_minutes: 帧内 bar 周期, 降级回放(5m)时按此折算特征窗口。
         """
         if minute_df is None or minute_df.is_empty() or "datetime" not in minute_df.columns:
             return minute_df
@@ -1893,7 +1908,7 @@ class StrategyEngine:
             exprs = custom_signals.build_intraday_expressions(definitions)
             if not exprs:
                 return minute_df
-            frame = build_feature_frame(minute_df)
+            frame = build_feature_frame(minute_df, bar_minutes=bar_minutes)
             if frame.is_empty():
                 return minute_df
             evaluated = custom_signals.apply_intraday_edges(frame, exprs).select(

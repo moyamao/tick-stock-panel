@@ -13,6 +13,8 @@ interface Props {
   pool: StrategyPool
   /** 新加入池的策略 ID (勾选/批量加入时回调, 页面决定是否立即扫描) */
   onAdded?: (ids: string[]) => void
+  /** 打开时默认选中的来源分区 (新建策略保存为草稿后直接落到「AI」) */
+  initialTab?: SourceTab
   onClose: () => void
 }
 
@@ -189,7 +191,7 @@ function GroupsManagerModal({ groups, active, onClose, onCreate, onRename, onReo
   </Modal>
 }
 
-export function StrategyPoolDialog({ pool, onAdded, onClose }: Props) {
+export function StrategyPoolDialog({ pool, onAdded, initialTab, onClose }: Props) {
   const { pool: poolIds, groups, groupNames, metaMap, archivedIds } = pool
   const [allStrategies, setAllStrategies] = useState<StrategyDetail[]>([])
   const [loading, setLoading] = useState(true)
@@ -198,7 +200,7 @@ export function StrategyPoolDialog({ pool, onAdded, onClose }: Props) {
   const [message, setMessage] = useState('')
   const [publishError, setPublishError] = useState('')
   const [publishingId, setPublishingId] = useState<string | null>(null)
-  const [activeTab, setActiveTab] = useState<SourceTab>('all')
+  const [activeTab, setActiveTab] = useState<SourceTab>(initialTab ?? 'all')
   const [groupFilter, setGroupFilter] = useState<string>('all')
   const [sort, setSort] = useState<LibrarySort>(loadLibrarySort)
   const [search, setSearch] = useState('')
@@ -313,7 +315,12 @@ export function StrategyPoolDialog({ pool, onAdded, onClose }: Props) {
     setPublishingId(strategy.id); setPublishError(''); setMessage('')
     try {
       await api.strategyPublish(strategy.id)
-      if (await loadStrategies()) setMessage(`已发布「${strategy.name}」，可勾选加入策略池。`)
+      // 草稿的来历就是「用户刚建好想用」, 发布后直接入池, 免去再勾一次
+      if (!poolSet.has(strategy.id)) {
+        pool.addToPool(strategy.id)
+        notifyAdded([strategy.id])
+      }
+      if (await loadStrategies()) setMessage(`已发布「${strategy.name}」并加入策略池。`)
     } catch (error) { setPublishError(error instanceof Error ? error.message : '发布失败，请重试') }
     finally { setPublishingId(null) }
   }
@@ -435,7 +442,7 @@ export function StrategyPoolDialog({ pool, onAdded, onClose }: Props) {
                   </div>
                 </div>
               })}</div>
-              {drafts.length > 0 && <div className="mt-4 border-t border-border px-2 pt-3"><h4 className="text-[11px] font-medium text-secondary">AI 草稿 · 发布后可加入</h4><p className="mt-1 text-[10px] leading-5 text-muted">发布会立即生效；发布后勾选即可入池。</p><div className="mt-2 space-y-1">{drafts.map(strategy => <div key={strategy.id} className="flex items-center gap-3 rounded-btn border border-purple-500/15 bg-purple-500/5 px-3 py-3"><div className="min-w-0 flex-1"><p className="break-words text-xs text-foreground">{strategy.name}</p><p className="mt-1 break-all text-[10px] text-muted">{strategy.id}</p></div><button type="button" disabled={disabled} onClick={() => void publish(strategy)} className="inline-flex shrink-0 items-center gap-1 rounded-btn border border-purple-500/25 px-2 py-1 text-[11px] text-purple-400 disabled:opacity-40">{publishingId === strategy.id && <Loader2 className="h-3 w-3 animate-spin" />}发布</button></div>)}</div></div>}
+              {drafts.length > 0 && <div className="mt-4 border-t border-border px-2 pt-3"><h4 className="text-[11px] font-medium text-secondary">AI 草稿 · 尚未发布</h4><p className="mt-1 text-[10px] leading-5 text-muted">草稿只在策略库可见、不参与扫描。点「发布并入池」会立即发布并加入策略池。</p><div className="mt-2 space-y-1">{drafts.map(strategy => <div key={strategy.id} className="flex items-center gap-3 rounded-btn border border-purple-500/15 bg-purple-500/5 px-3 py-3"><div className="min-w-0 flex-1"><p className="break-words text-xs text-foreground">{strategy.name}</p><p className="mt-1 break-all text-[10px] text-muted">{strategy.id}</p></div><button type="button" disabled={disabled} onClick={() => void publish(strategy)} className="inline-flex shrink-0 items-center gap-1 rounded-btn border border-purple-500/25 px-2 py-1 text-[11px] text-purple-400 disabled:opacity-40">{publishingId === strategy.id && <Loader2 className="h-3 w-3 animate-spin" />}发布并入池</button></div>)}</div></div>}
             </div>
           </div>
           <div className={cn('scrollbar-gutter-stable min-h-0 flex-1 overflow-y-auto overscroll-contain p-2', leftPane === 'archive' ? 'block' : 'hidden')} aria-label="档案库">

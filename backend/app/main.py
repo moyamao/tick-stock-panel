@@ -79,6 +79,11 @@ logging.basicConfig(
     level=settings.log_level,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+# 第三方 HTTP 客户端的请求流水默认是 INFO, 会把业务日志冲掉: 概念/行业成分同步
+# 一次就是几十行 "GET .../ths-stock-list 200 OK"。只压低这些库自己的 logger,
+# 业务 logger 仍按 LOG_LEVEL 输出, 管道/同步/回填进度不受影响。
+for _noisy in ("httpx", "httpcore"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 # 追加文件日志: uvicorn (含 --reload 开发模式) 默认只有 StreamHandler, 同步/管道等

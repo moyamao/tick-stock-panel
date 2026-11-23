@@ -46,6 +46,7 @@ interface HarnessOptions {
   ids?: string[]
   meta?: Record<string, StrategyLibraryMeta>
   groups?: StrategyPoolGroup[]
+  initialTab?: 'all' | 'custom' | 'ai' | 'composite'
 }
 
 let root: Root | null = null
@@ -56,7 +57,7 @@ const onAdded = vi.fn()
 const onClose = vi.fn()
 
 /** 状态化 StrategyPool 桩: 每个操作更新本地状态 (触发重渲染) 并记录调用序列 */
-function Harness({ ids: initialIds, meta: initialMeta, groups: initialGroups }: HarnessOptions) {
+function Harness({ ids: initialIds, meta: initialMeta, groups: initialGroups, initialTab }: HarnessOptions) {
   const [ids, setIds] = useState(initialIds ?? [])
   const [meta, setMeta] = useState(initialMeta ?? {})
   const [groups, setGroups] = useState(initialGroups ?? [])
@@ -108,7 +109,7 @@ function Harness({ ids: initialIds, meta: initialMeta, groups: initialGroups }: 
     prune: vi.fn(), handleStrategyDeleted: vi.fn(),
     isInPool: (id: string) => ids.includes(id),
   }
-  return <StrategyPoolDialog pool={pool} onAdded={onAdded} onClose={onClose} />
+  return <StrategyPoolDialog pool={pool} onAdded={onAdded} initialTab={initialTab} onClose={onClose} />
 }
 
 async function render(options: HarnessOptions = {}) {
@@ -169,6 +170,17 @@ it('AI tab lists only ai-source drafts with a publish button', async () => {
 
   await act(async () => { publishBtn!.click() })
   expect(mockStrategyPublish).toHaveBeenCalledWith('ai_breakout_v1')
+  // 草稿的来历是「刚建好想用」: 发布后直接入池, 不需要再勾一次
+  expect(calls).toContain('add:ai_breakout_v1')
+  expect(onAdded).toHaveBeenCalledWith(['ai_breakout_v1'])
+})
+
+it('initialTab 打开即定位到 AI 分区 (保存草稿后的落点)', async () => {
+  await render({ initialTab: 'ai' })
+
+  // AI 分区下只列 AI 草稿, 公开策略不出现
+  expect(library().textContent).toContain('AI突破')
+  expect(library().textContent).not.toContain('趋势跟随')
 })
 
 it('builtin research template is not offered anywhere in the pool', async () => {

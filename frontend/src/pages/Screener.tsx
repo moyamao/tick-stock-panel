@@ -67,8 +67,19 @@ export function Screener() {
   }, [])
   const [settingsStrategyId, setSettingsStrategyId] = useState<string | null>(null)
   const [showPoolDialog, setShowPoolDialog] = useState(false)
+  // 新建 AI 策略存成草稿后, 关掉建策略弹窗自动打开策略库并定位到「AI」分区,
+  // 否则草稿既不进公开列表也不进池, 用户会以为保存丢了。
+  const [poolDialogTab, setPoolDialogTab] = useState<'all' | 'custom' | 'ai' | 'composite'>('all')
+  const [pendingDraftId, setPendingDraftId] = useState<string | null>(null)
   const [showBuilder, setShowBuilder] = useState(false)
   const [builderMode, setBuilderMode] = useState<'create' | 'modify'>('create')
+  // 建策略弹窗关了以后再把策略库推到前台, 两个 Modal 不会叠在一起。
+  useEffect(() => {
+    if (showBuilder || !pendingDraftId) return
+    setPoolDialogTab('ai')
+    setShowPoolDialog(true)
+    setPendingDraftId(null)
+  }, [showBuilder, pendingDraftId])
   const [showStore, setShowStore] = useState(false)
   const [showDefaultParams, setShowDefaultParams] = useState(false)
   const [showComposite, setShowComposite] = useState(false)
@@ -1446,6 +1457,7 @@ export function Screener() {
       {showPoolDialog && (
         <StrategyPoolDialog
           pool={strategyPool}
+          initialTab={poolDialogTab}
           onAdded={(addedIds) => {
             // 新勾选的日线策略立即自动扫描, 免去手动点刷新; 纯排序/归档/删除不重跑
             if (assetType === 'stock' && addedIds.length > 0) {
@@ -1455,7 +1467,7 @@ export function Screener() {
               if (addedDaily.length > 0) requestRunAll({ date: asOf || undefined, strategyIds: addedDaily, ensure: true })
             }
           }}
-          onClose={() => setShowPoolDialog(false)}
+          onClose={() => { setShowPoolDialog(false); setPoolDialogTab('all') }}
         />
       )}
       <StrategyBuilderDialog
@@ -1465,8 +1477,10 @@ export function Screener() {
         existingStrategyIds={allStrategyIds}
         onSavedId={async (id, researchOnly) => {
           if (researchOnly) {
-            // AI 策略保存为 research_only 草稿, 不进入策略池, 提示用户去策略池发布
-            toast('AI 策略已保存为草稿，请在策略池「AI」标签发布后使用', 'success')
+            // AI 策略保存为 research_only 草稿: 不进公开列表也不进池。
+            // 关窗后自动打开策略库「AI」分区, 让用户立刻看到草稿并一键发布入池。
+            setPendingDraftId(id)
+            toast('已保存为 AI 草稿，正在打开策略库…', 'success')
             return
           }
           const data = await qc.fetchQuery({ queryKey: [...QK.screenerStrategies('all'), 'all'], queryFn: () => api.screenerStrategies(undefined, 'all'), staleTime: 0 })
