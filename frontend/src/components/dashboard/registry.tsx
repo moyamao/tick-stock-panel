@@ -125,6 +125,56 @@ function KpiWidget({ ctx }: { ctx: WidgetCtx }) {
   const amountSub = medianAmount > 0
     ? `均额 ${fmtBigNum(data.amount.avg)} · 中位 ${fmtBigNum(medianAmount)}${amountRatio > 0 ? ` · ${amountRatio.toFixed(1)}×` : ''}`
     : `均额 ${fmtBigNum(data.amount.avg)}`
+  // 量能水位: 与近一年日均对比, 单看绝对额无法判断今天算放量还是缩量。
+  // 盘中累计未完成, 后端按日内 U 型累积曲线折算成全天等效额
+  // (不能用「已过分钟/240」线性: A股早盘 30 分钟就成交全天 33%, 线性会高估数倍)。
+  const base = data.amount.baseline
+  const vsAvgPct = base?.vs_avg_pct ?? null
+  const paceShare = base?.pace_share ?? null
+  const paceReliable = base?.pace_reliable !== false
+  const paceReason = base?.pace_reason ?? null
+  // 同期对比: 当日累计直接比「过去一年同一交易分钟的累计额」, 不外推,
+  // 因此 09:33 起就能给结论; 收盘后退化为全天基准, 改由 vs_avg_pct 表达。
+  const same = base?.same_minute
+  const sameOk = same?.available === true && (same?.ratio ?? 0) > 0
+  const sameTooEarly = same?.reason === 'too_early'
+  const paceNote = !paceReliable && base?.intraday
+    ? (paceReason === 'too_early' ? '刚开盘，折算因子过大，暂不估算'
+      : paceReason === 'low_share' ? '今日成交额仍过小，暂不估算'
+        : '暂不估算')
+    : ''
+  const amountHint = [
+    `总成交额 ${fmtBigNum(data.amount.total)}`
+      + (sameOk ? `（${same!.time}，已交易 ${Math.round(same!.n ?? 0)} 分钟）` : ''),
+    sameOk
+      ? `同期对比：过去 ${same!.n_days ?? '—'} 个交易日 ${same!.time} 的累计成交额`
+        + `中位 ${fmtBigNum(same!.base_median)}（P25 ${fmtBigNum(same!.base_p25)} / P75 ${fmtBigNum(same!.base_p75)}）`
+      : '',
+    sameOk
+      ? `当前为同期中位的 ${same!.ratio!.toFixed(2)}×，处于历史同期 ${same!.percentile!.toFixed(0)}% 分位`
+        + (same!.position === 'below_p25' ? '（低于 P25，明显缩量）'
+          : same!.position === 'above_p75' ? '（高于 P75，明显放量）'
+            : '（处于常态区间）')
+      : '',
+    base?.days && !sameOk
+      ? `近一年日均 ${fmtBigNum(base.avg)}（${base.days} 个交易日：${base.start} ~ ${base.end}）`
+      : '',
+    vsAvgPct != null && !sameOk
+      ? `较日均 ${vsAvgPct >= 0 ? '+' : ''}${vsAvgPct.toFixed(1)}%`
+        + (base?.percentile != null ? `，处于近一年 ${base.percentile.toFixed(0)}% 分位` : '')
+      : '',
+    base?.intraday && paceNote ? `盘中：${paceNote}` : '',
+    base?.intraday && paceShare != null && paceReliable
+      ? `全天预估 ${fmtBigNum(base.paced_amount)}`
+        + (vsAvgPct != null ? `（较日均 ${vsAvgPct >= 0 ? '+' : ''}${vsAvgPct.toFixed(0)}%）` : '')
+        + `：按近 ${base.n_days ?? ''} 个交易日的日内分布，${Math.round(base.elapsed_minutes ?? 0)} 分钟时`
+        + `通常已成交全天的 ${(paceShare * 100).toFixed(1)}%`
+        + `（曲线 ${base.window_start ?? '—'} ~ ${base.window_end ?? '—'}）`
+      : '',
+    `均额 ${fmtBigNum(data.amount.avg)} = 总成交额 ÷ 参与统计标的数(${data.breadth.total})`,
+    `中位 ${fmtBigNum(medianAmount)} = 所有个股成交额的中位数（更接近「典型个股」）`,
+    `倍数 ${amountRatio ? amountRatio.toFixed(2) : '—'}× = 均额 ÷ 中位；>2 说明成交额向少数个股集中（资金抱团），接近 1 说明分布均匀`,
+  ].filter(Boolean).join('\n')
   return (
     <div className="grid h-full grid-cols-3 gap-1 xl:grid-cols-6">
       <KpiCell label="个股涨 / 平 / 跌" value={<><span className="text-bull">{data.breadth.up}</span><span className="text-muted">/</span><span className="text-muted">{data.breadth.flat}</span><span className="text-muted">/</span><span className="text-bear">{data.breadth.down}</span></>} sub={`上涨率 ${data.breadth.up_pct.toFixed(1)}%`} />
@@ -154,14 +204,25 @@ function KpiWidget({ ctx }: { ctx: WidgetCtx }) {
       />
       <KpiCell
         label="成交额"
-        value={fmtBigNum(data.amount.total)}
+        value={<>
+          {fmtBigNum(data.amount.total)}
+          {sameOk ? (
+            <span
+              className={`ml-1.5 align-middle text-[11px] font-semibold ${(same!.ratio ?? 1) >= 1 ? 'text-bull' : 'text-bear'}`}
+              title={`同期 ${same!.time} 中位成交额 ${fmtBigNum(same!.base_median)}`}
+            >
+              同期 {same!.ratio!.toFixed(2)}×
+            </span>
+          ) : vsAvgPct != null ? (
+            <span className={`ml-1.5 align-middle text-[11px] font-semibold ${vsAvgPct >= 0 ? 'text-bull' : 'text-bear'}`}>
+              {vsAvgPct >= 0 ? '+' : ''}{vsAvgPct.toFixed(0)}%
+            </span>
+          ) : (base?.intraday && !paceReliable) || sameTooEarly ? (
+            <span className="ml-1.5 align-middle text-[11px] font-normal text-muted">待估</span>
+          ) : null}
+        </>}
         sub={amountSub}
-        hint={
-          `总成交额 ${fmtBigNum(data.amount.total)}\n`
-          + `均额 ${fmtBigNum(data.amount.avg)} = 总成交额 ÷ 参与统计标的数(${data.breadth.total})\n`
-          + `中位 ${fmtBigNum(medianAmount)} = 所有个股成交额的中位数（更接近「典型个股」）\n`
-          + `倍数 ${amountRatio ? amountRatio.toFixed(2) : '—'}× = 均额 ÷ 中位；>2 说明成交额向少数个股集中（资金抱团），接近 1 说明分布均匀`
-        }
+        hint={amountHint}
       />
       <KpiCell label="换手 / 量比" value={`${fmtPrice(data.activity.avg_turnover, 1)}% / ${fmtPrice(data.activity.vol_ratio, 2)}`} sub={`高换手 ${data.activity.high_turnover} · 放量占比 ${fmtPrice(data.activity.high_vol_ratio, 1)}%`} tone="accent" />
     </div>

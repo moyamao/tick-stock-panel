@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
 import os
 import re
@@ -21,9 +22,13 @@ from typing import Any
 
 import polars as pl
 
+from app.market_time import cn_now, cn_today
 from app.services.ext_data import ExtConfig, ExtConfigStore
 from app.services.index_const import CORE_INDEX_NAMES, CORE_INDEX_SYMBOLS
 from app.services.screener import ScreenerService
+from app.services.turnover_baseline import build_baseline
+
+logger = logging.getLogger(__name__)
 
 # ================================================================
 # 常量(核心指数清单单一权威: app.services.index_const)
@@ -418,7 +423,7 @@ def build_market_overview(
             "quote_status": status,
             "indices": indices,
             "breadth": {"total": 0, "up": 0, "down": 0, "flat": 0, "up_pct": 0, "down_pct": 0},
-            "amount": {"total": 0, "avg": 0, "median": 0, "concentration": 0},
+            "amount": {"total": 0, "avg": 0, "median": 0, "concentration": 0, "baseline": {}},
             "boards": [],
             "limit": {"limit_up": 0, "broken": 0, "failed": 0, "limit_down": 0, "max_boards": 0, "tiers": []},
             "distribution": [],
@@ -467,6 +472,18 @@ def build_market_overview(
     # 接近 1 说明分布均匀、普涨/普跌形态。
     median_amount = sorted(amounts)[len(amounts) // 2] if amounts else 0
     amount_concentration = avg_amount / median_amount if median_amount else 0
+
+    # 与近一年日均对比: 单看绝对额没有参照, 需要历史基准才能判断量能水位。
+    # 盘中当日累计尚未完成, 传入当前时刻由 U 型曲线折算成全天等效额
+    # (不能用「已过分钟/240」线性折算: 早盘 30 分钟就占全天 33%, 线性会高估数倍)。
+    try:
+        now = cn_now() if as_of == cn_today() else None
+        amount_baseline = build_baseline(
+            repo.store.data_dir, as_of, total_amount, now=now,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.warning("成交额基准计算失败: %s", e)
+        amount_baseline = {}
 
     pct_values = [_finite(r.get("change_pct")) for r in rows]
     pct_values = [v for v in pct_values if v is not None]
@@ -617,6 +634,7 @@ def build_market_overview(
             "avg": avg_amount,
             "median": median_amount,
             "concentration": amount_concentration,
+            "baseline": amount_baseline,
         },
         "boards": boards,
         "limit": {"limit_up": limit_up, "broken": broken, "failed": 0, "limit_down": limit_down, "max_boards": max_boards, "seal_rate": seal_rate, "tiers": tiers, "sealed_ready": sealed_ready, "fake_up": fake_up, "fake_down": fake_down},

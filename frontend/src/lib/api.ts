@@ -554,7 +554,61 @@ export interface OverviewMarket {
     strong_up?: number
     strong_down?: number
   }
-  amount: { total: number; avg: number; median?: number; concentration?: number }
+  amount: {
+    total: number
+    avg: number
+    median?: number
+    concentration?: number
+    /** 近一年成交额基准与当日对比（近 N 个交易日日均/中位/分位） */
+    baseline?: {
+      days?: number
+      window_days?: number
+      avg?: number
+      median?: number
+      p25?: number
+      p75?: number
+      start?: string | null
+      end?: string | null
+      vs_avg_pct?: number | null
+      percentile?: number | null
+      intraday?: boolean
+      paced_amount?: number | null
+      elapsed_minutes?: number | null
+      /** 当前时刻的历史累计成交占比（U 型曲线），如 0.333 = 全天已成交 33.3% */
+      pace_share?: number | null
+      /** 折算是否可信；早盘前几分钟因子过大时为 false，此时不给 vs_avg_pct */
+      pace_reliable?: boolean
+      /** 'ok' | 'too_early' | 'low_share' | 'no_data' | 'closed' */
+      pace_reason?: string | null
+      /** 折算曲线的数据窗口，用于口径追溯 */
+      window_start?: string
+      window_end?: string
+      n_days?: number
+      /** 同期对比：当日累计 vs 过去一年「同一交易分钟」的累计额分布（不外推） */
+      same_minute?: {
+        available?: boolean
+        /** 'too_early' | 'closed' | 'no_baseline' | 'error' */
+        reason?: string
+        n?: number
+        /** 时点，如 '10:00' */
+        time?: string
+        cum?: number
+        base_median?: number
+        base_p25?: number
+        base_p75?: number
+        /** 当日累计 ÷ 同期中位 */
+        ratio?: number
+        vs_median_pct?: number
+        /** 在历史同期累计额分布中的分位（0~100） */
+        percentile?: number
+        /** 'below_p25' | 'normal' | 'above_p75' */
+        position?: string
+        n_days?: number
+        start?: string | null
+        end?: string | null
+      }
+    }
+  }
   boards: { board: string; count: number; up: number; down: number; up_pct: number; amount: number }[]
   limit: { limit_up: number; broken: number; failed: number; limit_down: number; max_boards: number; seal_rate?: number; tiers: { boards: number; count: number; stocks?: { symbol: string; name?: string; amount?: number }[] }[]; sealed_ready?: boolean; fake_up?: number; fake_down?: number }
   distribution: { label: string; count: number; pct: number }[]
