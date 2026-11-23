@@ -119,6 +119,12 @@ function KpiWidget({ ctx }: { ctx: WidgetCtx }) {
   const highestTier = data.limit.tiers.find(t => t.boards === data.limit.max_boards)
   const topStocks = (highestTier?.stocks ?? []).filter(stock => stock.symbol).slice(0, 3)
   const highestBoards = `${data.limit.max_boards || 0}板`
+  // 均额被少数巨量股拉高: 同时给出中位成交额与两者之比(资金集中度/抱团度)
+  const medianAmount = data.amount.median ?? 0
+  const amountRatio = data.amount.concentration ?? 0
+  const amountSub = medianAmount > 0
+    ? `均额 ${fmtBigNum(data.amount.avg)} · 中位 ${fmtBigNum(medianAmount)}${amountRatio > 0 ? ` · ${amountRatio.toFixed(1)}×` : ''}`
+    : `均额 ${fmtBigNum(data.amount.avg)}`
   return (
     <div className="grid h-full grid-cols-3 gap-1 xl:grid-cols-6">
       <KpiCell label="个股涨 / 平 / 跌" value={<><span className="text-bull">{data.breadth.up}</span><span className="text-muted">/</span><span className="text-muted">{data.breadth.flat}</span><span className="text-muted">/</span><span className="text-bear">{data.breadth.down}</span></>} sub={`上涨率 ${data.breadth.up_pct.toFixed(1)}%`} />
@@ -146,7 +152,17 @@ function KpiWidget({ ctx }: { ctx: WidgetCtx }) {
           </span>
         ) : `梯队 ${data.limit.tiers.length}`}
       />
-      <KpiCell label="成交额" value={fmtBigNum(data.amount.total)} sub={`均额 ${fmtBigNum(data.amount.avg)}`} />
+      <KpiCell
+        label="成交额"
+        value={fmtBigNum(data.amount.total)}
+        sub={amountSub}
+        hint={
+          `总成交额 ${fmtBigNum(data.amount.total)}\n`
+          + `均额 ${fmtBigNum(data.amount.avg)} = 总成交额 ÷ 参与统计标的数(${data.breadth.total})\n`
+          + `中位 ${fmtBigNum(medianAmount)} = 所有个股成交额的中位数（更接近「典型个股」）\n`
+          + `倍数 ${amountRatio ? amountRatio.toFixed(2) : '—'}× = 均额 ÷ 中位；>2 说明成交额向少数个股集中（资金抱团），接近 1 说明分布均匀`
+        }
+      />
       <KpiCell label="换手 / 量比" value={`${fmtPrice(data.activity.avg_turnover, 1)}% / ${fmtPrice(data.activity.vol_ratio, 2)}`} sub={`高换手 ${data.activity.high_turnover} · 放量占比 ${fmtPrice(data.activity.high_vol_ratio, 1)}%`} tone="accent" />
     </div>
   )

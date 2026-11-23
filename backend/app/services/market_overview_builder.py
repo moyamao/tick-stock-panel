@@ -418,7 +418,7 @@ def build_market_overview(
             "quote_status": status,
             "indices": indices,
             "breadth": {"total": 0, "up": 0, "down": 0, "flat": 0, "up_pct": 0, "down_pct": 0},
-            "amount": {"total": 0, "avg": 0},
+            "amount": {"total": 0, "avg": 0, "median": 0, "concentration": 0},
             "boards": [],
             "limit": {"limit_up": 0, "broken": 0, "failed": 0, "limit_down": 0, "max_boards": 0, "tiers": []},
             "distribution": [],
@@ -462,6 +462,11 @@ def build_market_overview(
     amounts = [_finite(r.get("amount")) or 0 for r in rows]
     total_amount = sum(amounts)
     avg_amount = total_amount / total if total else 0
+    # 中位成交额: 算术均值被少数巨量股拉高, 中位数才是「典型个股」的量。
+    # 两者之比即资金集中度(抱团度): 明显 >2 说明成交额向少数个股集中,
+    # 接近 1 说明分布均匀、普涨/普跌形态。
+    median_amount = sorted(amounts)[len(amounts) // 2] if amounts else 0
+    amount_concentration = avg_amount / median_amount if median_amount else 0
 
     pct_values = [_finite(r.get("change_pct")) for r in rows]
     pct_values = [v for v in pct_values if v is not None]
@@ -607,7 +612,12 @@ def build_market_overview(
             "strong_up": strong_up,
             "strong_down": strong_down,
         },
-        "amount": {"total": total_amount, "avg": avg_amount},
+        "amount": {
+            "total": total_amount,
+            "avg": avg_amount,
+            "median": median_amount,
+            "concentration": amount_concentration,
+        },
         "boards": boards,
         "limit": {"limit_up": limit_up, "broken": broken, "failed": 0, "limit_down": limit_down, "max_boards": max_boards, "seal_rate": seal_rate, "tiers": tiers, "sealed_ready": sealed_ready, "fake_up": fake_up, "fake_down": fake_down},
         "distribution": _pct_band_rows(pct_values),

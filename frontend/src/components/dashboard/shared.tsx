@@ -138,11 +138,11 @@ export function MiniMetric({ label, value, cls = 'text-foreground' }: { label: s
   )
 }
 
-export function KpiCell({ label, value, sub, tone = 'neutral' }: { label: ReactNode; value: ReactNode; sub?: ReactNode; tone?: 'bull' | 'bear' | 'accent' | 'neutral' }) {
+export function KpiCell({ label, value, sub, tone = 'neutral', hint }: { label: ReactNode; value: ReactNode; sub?: ReactNode; tone?: 'bull' | 'bear' | 'accent' | 'neutral'; hint?: string }) {
   const isPlain = typeof value === 'string' || typeof value === 'number'
   const color = tone === 'bull' ? 'text-bull' : tone === 'bear' ? 'text-bear' : tone === 'accent' ? 'text-accent' : 'text-foreground'
   return (
-    <div className="min-w-0 overflow-hidden rounded-lg border border-border bg-surface/80 px-2 py-1 shadow-[0_1px_2px_hsl(var(--border)/0.4)]">
+    <div title={hint} className="min-w-0 overflow-hidden rounded-lg border border-border bg-surface/80 px-2 py-1 shadow-[0_1px_2px_hsl(var(--border)/0.4)]">
       <div className="flex items-center gap-1 text-[11px] text-muted">{label}</div>
       <div className={`mt-1 truncate font-mono text-lg font-semibold leading-none tabular-nums ${isPlain ? color : 'text-foreground'}`}>{value}</div>
       {sub && <div className="mt-1 truncate text-[10px] text-muted">{sub}</div>}
