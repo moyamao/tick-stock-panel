@@ -74,11 +74,11 @@ function EmotionRadarCard({ ctx }: { ctx: WidgetCtx }) {
           <SectionTitle
             icon={Sparkles}
             title="情绪雷达"
-            hint={`情绪评分 ${ctx.score}`}
+            hint={`情绪评分 ${ctx.score} · 悬停顶点看构成`}
             onConfig={() => setConfigOpen(true)}
             configTitle="配置情绪评分的计算方式"
           />
-          <EmotionRadar radar={ctx.data.radar} score={ctx.score} />
+          <EmotionRadar radar={ctx.data.radar} score={ctx.score} detail={ctx.data.emotion?.dimensions} />
         </>,
         { style: { borderColor: `${scoreColor(ctx.score)}40` } },
       )}

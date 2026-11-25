@@ -97,6 +97,96 @@ def score_of(value, low: float, high: float) -> int:
     return max(0, min(100, round((v - low) / (high - low) * 100)))
 
 
+# 子项「实际值」的量纲与格式由后端决定, 前端只渲染字符串 —— 同一份配置里
+# 0.0327 表示 +3.27%、61.03 表示 61.0%、1.86 表示量比, 三种量纲混在一起,
+# 让前端猜单位必然出错。key 是固定的 (配置不支持增删指标), 故按 key 直查。
+_TERM_KIND: dict[str, str] = {
+    "avg_index_pct": "pct_signed",     # -0.95%
+    "up_pct": "pct",                   # 61.0%
+    "avg_pct": "frac_signed",          # 0.0123 → +1.23%
+    "median_pct": "frac_signed",
+    "strong_diff_pct": "pct_signed",   # +3.50%
+    "avg_vol_ratio": "ratio",          # 1.86
+    "high_vol_pct": "pct",
+    "limit_up": "count",               # 52 家
+    "seal_rate": "pct",
+    "max_boards": "board",             # 4 板
+    "tier2_count": "count",
+    "down_pct": "pct",
+    "strong_down_pct": "pct",
+    "mainline_avg": "frac_signed",
+    "mainline_cover_pct": "pct",
+}
+_KIND_BY_UNIT = {"%": "pct", "家": "count", "板": "board"}
+
+
+def _term_kind(term: dict) -> str:
+    return _TERM_KIND.get(term["key"]) or _KIND_BY_UNIT.get(term.get("unit") or "", "ratio")
+
+
+def format_term_value(term: dict, value) -> str:
+    """单个指标值 → 展示字符串。非有限值退化为 '—'。"""
+    v = _finite(value)
+    if v is None:
+        return "—"
+    kind = _term_kind(term)
+    if kind == "frac_signed":
+        return f"{v * 100:+.2f}%"
+    if kind == "pct_signed":
+        return f"{v:+.2f}%"
+    if kind == "pct":
+        return f"{v:.1f}%"
+    if kind == "ratio":
+        return f"{v:.2f}"
+    if kind == "board":
+        return f"{v:.0f} 板"
+    return f"{v:.0f} 家"
+
+
+def format_term_range(term: dict) -> str:
+    """归一化区间 → 展示字符串, 与 format_term_value 同一量纲。"""
+    low = _finite(term.get("low")) or 0.0
+    high = _finite(term.get("high")) or 0.0
+    kind = _term_kind(term)
+    if kind == "frac_signed":
+        return f"{low * 100:+.2f}% ~ {high * 100:+.2f}%"
+    if kind == "pct_signed":
+        return f"{low:+.2f}% ~ {high:+.2f}%"
+    if kind == "pct":
+        return f"{low:.0f}% ~ {high:.0f}%"
+    if kind == "ratio":
+        return f"{low:.2f} ~ {high:.2f}"
+    if kind == "board":
+        return f"{low:.0f} ~ {high:.0f} 板"
+    return f"{low:.0f} ~ {high:.0f} 家"
+
+
+def dimension_terms(dim: dict, metrics: dict) -> list[dict]:
+    """该维度在当前指标下的逐子项明细 (供卡片 hover 解释 「这个分数怎么来的」)。
+
+    跳过规则与 dimension_value 一致: 只统计存在且有正权重的子项, 缺数不当作 0。
+    这里只做展示, 维度分仍以 dimension_value 的结果为准 (它是逐位对齐历史口径的实现)。
+    """
+    out: list[dict] = []
+    for term in dim["terms"]:
+        if term["key"] not in metrics:
+            continue
+        weight = max(0.0, float(term.get("weight") or 0))
+        if weight <= 0:
+            continue
+        raw = metrics[term["key"]]
+        out.append({
+            "key": term["key"],
+            "label": term["label"],
+            "weight": round(weight, 4),
+            "score": score_of(raw, term["low"], term["high"]),
+            "value": _finite(raw),
+            "value_text": format_term_value(term, raw),
+            "range_text": format_term_range(term),
+        })
+    return out
+
+
 def merge_config(raw: dict | None) -> dict:
     """用户配置 → 完整配置 (逐字段合并, 缺项补默认)。
 
@@ -188,24 +278,35 @@ def dimension_value(dim: dict, metrics: dict) -> int:
 
 
 def compute(metrics: dict, config: dict | None = None) -> dict:
-    """指标 + 配置 → {score, label, radar, dimensions}。
+    """指标 + 配置 → {score, label, radar, dimensions, detail}。
 
     radar 保持历史形状 [{key,label,value}] (前端雷达图与复盘快照依赖),
-    dimensions 额外带权重与命中分, 供配置面板展示「各维度当前实际得分」。
+    dimensions 额外带权重与命中分, 供配置面板展示「各维度当前实际得分」,
+    detail 再往下拆到子项 (实际值/区间/得分), 供卡片 hover 解释分数来源。
     """
     cfg = merge_config(config)
     radar: list[dict] = []
     dims: list[dict] = []
+    detail: list[dict] = []
     for key in DIMENSION_ORDER:
         dim = cfg["dimensions"][key]
         value = dimension_value(dim, metrics)
         radar.append({"key": key, "label": dim["label"], "value": value})
+        invert = bool(dim.get("invert"))
         dims.append({
             "key": key,
             "label": dim["label"],
             "value": value,
             "weight": dim["weight"],
-            "invert": bool(dim.get("invert")),
+            "invert": invert,
+        })
+        detail.append({
+            "key": key,
+            "label": dim["label"],
+            "value": value,
+            "weight": dim["weight"],
+            "invert": invert,
+            "terms": dimension_terms(dim, metrics),
         })
 
     # 等权时直接取整数均值: 权重在均值里本就约掉, 而 Python 3.12+ 的 sum() 对
@@ -228,6 +329,7 @@ def compute(metrics: dict, config: dict | None = None) -> dict:
         "label": label_of(score, cfg["thresholds"]),
         "radar": radar,
         "dimensions": dims,
+        "detail": detail,
         "thresholds": cfg["thresholds"],
     }
 

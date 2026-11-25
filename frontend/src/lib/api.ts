@@ -615,7 +615,12 @@ export interface OverviewMarket {
   trend: { above_ma5: number; above_ma20: number; above_ma60: number; above_ma5_pct: number; above_ma20_pct: number; above_ma60_pct: number; new_high: number; new_low: number }
   activity: { avg_turnover: number; high_turnover: number; high_vol_ratio: number; vol_ratio: number }
   radar: { key: string; label: string; value: number }[]
-  emotion: { score: number; label: string }
+  emotion: {
+    score: number
+    label: string
+    /** 六维逐子项明细: 实际值 / 归一化区间 / 子项得分，供 hover 解释分数来源 */
+    dimensions?: EmotionDimensionDetail[]
+  }
   top_gainers: MarketSnapshotRow[]
   top_losers: MarketSnapshotRow[]
   turnover_leaders: MarketSnapshotRow[]
@@ -789,6 +794,30 @@ export interface MainlineFilter {
 }
 
 // ===== 情绪评分口径 (看板「情绪雷达」配置对话框) =====
+
+/** 一个子项的当期取值与命中分（后端已格式化好文案，前端不猜单位） */
+export interface EmotionTermDetail {
+  key: string
+  label: string
+  weight: number
+  /** 该子项归一化后的 0..100 分 */
+  score: number
+  value: number | null
+  /** 实际值文案，如 "61.0%" / "1.86" / "+7.35%" / "52 家" */
+  value_text: string
+  /** 归一化区间文案，如 "20% ~ 80%" */
+  range_text: string
+}
+
+/** 一个维度的当期构成：维度分 = 子项分按权重加权（invert 时取 100−x） */
+export interface EmotionDimensionDetail {
+  key: string
+  label: string
+  value: number
+  weight: number
+  invert?: boolean
+  terms: EmotionTermDetail[]
+}
 
 /** 一个子项: 原始指标 → [low, high] 归一化到 0..100, 再按 weight 参与维度合成 */
 export interface EmotionScoreTerm {

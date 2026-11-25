@@ -656,7 +656,9 @@ def build_market_overview(
             "vol_ratio": avg_vol_ratio,
         },
         "radar": radar,
-        "emotion": {"score": emotion_score, "label": emotion_label},
+        # dimensions 是六维的逐子项明细 (实际值/归一化区间/子项得分),
+        # 供卡片 hover 回答「这个顶点为什么是 31 分」; scores 仍以 radar 为准。
+        "emotion": {"score": emotion_score, "label": emotion_label, "dimensions": emotion["detail"]},
         "top_gainers": _top_rows(rows, "change_pct", True),
         "top_losers": _top_rows(rows, "change_pct", False),
         "turnover_leaders": _top_rows(rows, "amount", True),

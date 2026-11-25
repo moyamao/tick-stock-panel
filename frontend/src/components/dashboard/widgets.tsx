@@ -2,11 +2,12 @@
  * 看板展示组件。市场概览和个股详情回调由 Dashboard 页提供，
  * 避免各卡片重复查询行情或自行挂载详情。
  */
+import { useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
 import { ArrowDownRight, ArrowUpRight, Flame } from 'lucide-react'
-import { api, type MarketSnapshotRow, type OverviewDimensionRankItem, type OverviewMarket, type AlertEvent } from '@/lib/api'
+import { api, type EmotionDimensionDetail, type MarketSnapshotRow, type OverviewDimensionRankItem, type OverviewMarket, type AlertEvent } from '@/lib/api'
 import { fmtBigNum, fmtPct } from '@/lib/format'
 import { dimensionKindForSourceField, type DimensionMembersTarget } from '@/components/DimensionMembersDialog'
 import { cn } from '@/lib/cn'
@@ -99,12 +100,21 @@ export function DistributionBars({ rows }: { rows: OverviewMarket['distribution'
 }
 
 // ===== 情绪雷达 (手写 SVG) =====
-export function EmotionRadar({ radar, score }: { radar: OverviewMarket['radar']; score: number }) {
+// 顶点可 hover: 浮层给出该维度的逐子项构成 (实际值 → 归一化分),
+// 回答「这个顶点为什么是 31 分」。明细由后端 emotion.dimensions 提供。
+export function EmotionRadar({ radar, score, detail }: {
+  radar: OverviewMarket['radar']
+  score: number
+  detail?: EmotionDimensionDetail[]
+}) {
   const size = 240
   const cx = size / 2
   const cy = size / 2
   const maxR = 78
   const color = scoreColorValue(score)
+  const svgRef = useRef<SVGSVGElement | null>(null)
+  // x/y/w/h 为容器像素坐标 (悬停时用 getBoundingClientRect 现算, 不引 ResizeObserver)
+  const [hover, setHover] = useState<{ idx: number; x: number; y: number; w: number; h: number } | null>(null)
   if (!radar.length) return <div className="flex h-52 items-center justify-center text-xs text-muted">暂无雷达数据</div>
   const points = radar.map((r, i) => {
     const angle = -Math.PI / 2 + i * 2 * Math.PI / radar.length
@@ -128,9 +138,36 @@ export function EmotionRadar({ radar, score }: { radar: OverviewMarket['radar'];
       return `${cx + Math.cos(angle) * maxR * level},${cy + Math.sin(angle) * maxR * level}`
     }).join(' '),
   }))
+  const detailByKey = new Map((detail ?? []).map(d => [d.key, d]))
+  // viewBox 240×240 用 meet 缩放进 h-56 w-full 的框 → 左右/上下可能有留白, 需还原
+  const showAt = (idx: number) => {
+    const svg = svgRef.current
+    if (!svg) return
+    const r = svg.getBoundingClientRect()
+    const s = Math.min(r.width, r.height) / size
+    const p = points[idx]
+    setHover({
+      idx,
+      x: (r.width - size * s) / 2 + p.x * s,
+      y: (r.height - size * s) / 2 + p.y * s,
+      w: r.width,
+      h: r.height,
+    })
+  }
+  const active = hover ? points[hover.idx] : null
+  const activeDetail = active ? detailByKey.get(active.key) : undefined
+  const TIP_W = 228
+  const tipLeft = hover ? Math.max(4, Math.min(hover.w - TIP_W - 4, hover.x - TIP_W / 2)) : 0
+  const placeBelow = hover ? hover.y < hover.h / 2 : true
   return (
-    <div className="flex justify-center">
-      <svg viewBox={`0 0 ${size} ${size}`} className="h-56 w-full">
+    <div className="relative flex justify-center">
+      <svg
+        ref={svgRef}
+        viewBox={`0 0 ${size} ${size}`}
+        className="h-56 w-full"
+        role="img"
+        aria-label={`情绪雷达：总分 ${score}。悬停各顶点可看该维度的构成。`}
+      >
         <defs>
           <radialGradient id="emotionRadarFill" cx="50%" cy="45%" r="70%">
             <stop offset="0%" stopColor={`${color}57`} />
@@ -154,13 +191,83 @@ export function EmotionRadar({ radar, score }: { radar: OverviewMarket['radar'];
         ))}
         {points.map(p => <line key={p.key} x1={cx} y1={cy} x2={p.gx} y2={p.gy} stroke="hsl(var(--border) / 0.4)" />)}
         <polygon points={polygon} fill="url(#emotionRadarFill)" stroke={color} strokeWidth="2" />
-        {points.map(p => <circle key={p.key} cx={p.x} cy={p.y} r="2.8" fill={color} stroke="hsl(var(--surface) / 0.9)" strokeWidth="1" />)}
+        {points.map((p, i) => (
+          <g key={p.key}>
+            {/* 悬停高亮: 光环 + 加粗顶点, 给出「这里有明细」的可操作暗示 */}
+            {hover?.idx === i && <circle cx={p.x} cy={p.y} r="7" fill={`${color}2b`} />}
+            <circle cx={p.x} cy={p.y} r={hover?.idx === i ? 3.6 : 2.8} fill={color} stroke="hsl(var(--surface) / 0.9)" strokeWidth="1" />
+          </g>
+        ))}
         <circle cx={cx} cy={cy} r="29" fill="url(#emotionRadarCenter)" />
         <text x={cx} y={cy + 7} textAnchor="middle" className="fill-foreground font-mono text-[24px] font-bold">{score}</text>
-        {points.map(p => (
-          <text key={`${p.key}-label`} x={p.lx} y={p.ly + 4} textAnchor="middle" className="fill-secondary text-[10px] font-medium">{p.label}</text>
-        ))}
+        {points.map((p, i) => {
+          const d = detailByKey.get(p.key)
+          const tipText = d && d.terms.length
+            ? `${d.label} ${d.value} 分（权重 ${d.weight}）\n`
+              + d.terms.map(t => `${t.label} ${t.value_text} → ${t.score} 分`).join('\n')
+              + (d.invert ? '\n逆向维度：子项越低越好' : '')
+            : `${p.label} ${p.value} 分`
+          return (
+            <g
+              key={`${p.key}-hit`}
+              style={{ cursor: 'help' }}
+              onMouseEnter={() => showAt(i)}
+              onMouseLeave={() => setHover(null)}
+            >
+              {/* 命中区比视觉顶点大, 便于对齐; 同时兜底无 hover 场景的浏览器原生提示 */}
+              <title>{tipText}</title>
+              <circle cx={p.x} cy={p.y} r="13" fill="transparent" />
+              <circle cx={p.lx} cy={p.ly + 1} r="13" fill="transparent" />
+              <text
+                x={p.lx} y={p.ly + 4} textAnchor="middle"
+                className={cn('text-[10px] font-medium', hover?.idx === i ? 'fill-foreground' : 'fill-secondary')}
+              >
+                {p.label}
+              </text>
+            </g>
+          )
+        })}
       </svg>
+      {hover && active && (
+        <div
+          className="pointer-events-none absolute z-30 rounded-lg border border-border bg-surface/95 px-2 py-1.5 shadow-lg backdrop-blur-sm"
+          style={{
+            left: tipLeft,
+            top: placeBelow ? hover.y + 10 : hover.y - 10,
+            width: TIP_W,
+            transform: placeBelow ? undefined : 'translateY(-100%)',
+          }}
+        >
+          <div className="flex items-baseline gap-1.5">
+            <span className="text-[11px] font-semibold text-foreground">{active.label}</span>
+            <span className="font-mono text-[13px] font-bold" style={{ color: scoreColorValue(active.value) }}>{active.value}</span>
+            {activeDetail?.invert && (
+              <span className="rounded bg-warning/15 px-1 py-px text-[9px] leading-none text-warning">逆向</span>
+            )}
+            <span className="ml-auto font-mono text-[9px] text-muted">权重 {activeDetail?.weight ?? 1}</span>
+          </div>
+          <div className="mt-1 space-y-1">
+            {(activeDetail?.terms ?? []).map(t => (
+              <div key={t.key}>
+                <div className="flex items-baseline gap-1 text-[10px] leading-tight">
+                  <span className="min-w-0 truncate text-secondary">{t.label}</span>
+                  <span className="ml-auto shrink-0 font-mono text-foreground">{t.value_text}</span>
+                  <span className="shrink-0 font-mono text-muted">→{t.score}</span>
+                </div>
+                <div className="text-[9px] leading-tight text-muted/70">区间 {t.range_text} · 权重 {t.weight}</div>
+              </div>
+            ))}
+            {!activeDetail?.terms.length && (
+              <div className="text-[10px] text-muted">该维度本次无指标数据，按中性 50 计</div>
+            )}
+          </div>
+          {activeDetail?.invert && (
+            <div className="mt-1 border-t border-border/50 pt-1 text-[9px] leading-tight text-muted">
+              逆向：子项越低越好，维度分 = 100 − 子项加权
+            </div>
+          )}
+        </div>
+      )}
     </div>
   )
 }

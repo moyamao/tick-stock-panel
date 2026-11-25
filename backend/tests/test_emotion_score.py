@@ -198,3 +198,71 @@ def test_compute_returns_dimension_details() -> None:
     resilience = next(d for d in res["dimensions"] if d["key"] == "resilience")
     assert resilience["invert"] is True
     assert res["label"] in ("强势", "偏暖", "震荡", "偏冷", "冰点")
+
+
+def test_detail_terms_explain_dimension_value() -> None:
+    """detail 的子项明细必须能反推维度分 —— 否则卡片 hover 的解释是假的。
+
+    覆盖权重和归一化与逆向取反两个易错点: 子项分×权重 求和(必要时归一化)后
+    取整, 逆向维度取 100−x, 必须与 dimension_value 逐位相等。
+    """
+    rng = random.Random(11)
+    for _ in range(500):
+        m = _sample(rng)
+        res = compute(m, None)
+        for dim in res["detail"]:
+            terms = dim["terms"]
+            assert terms, "默认口径下每个维度都应有子项明细"
+            # 必须按顺序累加: Python 3.12 起 sum() 对浮点走补偿求和, 结果比
+            # dimension_value 的顺序累加更精确, 在 .5 边界上会差 1 分。
+            wsum = 0.0
+            acc = 0.0
+            for t in terms:
+                acc += t["score"] * t["weight"]
+                wsum += t["weight"]
+            weighted = acc if abs(wsum - 1.0) < 1e-9 else acc / wsum
+            expected = 100 - round(weighted) if dim["invert"] else round(weighted)
+            assert dim["value"] == expected, f"{dim['label']} 明细与维度分不一致"
+
+
+def test_detail_formats_values_in_their_own_units() -> None:
+    """三种量纲必须各自渲染对: 0.0735 是 +7.35% 而不是 0.07 或 7%。"""
+    metrics = {
+        "avg_index_pct": -0.9518, "up_pct": 61.03, "avg_pct": 0.0123,
+        "median_pct": 0.0042, "strong_diff_pct": 3.499, "avg_vol_ratio": 1.8635,
+        "high_vol_pct": 53.4, "limit_up": 52, "seal_rate": 83.87, "max_boards": 4,
+        "tier2_count": 12, "down_pct": 36.69, "strong_down_pct": 4.109,
+        "mainline_avg": 0.0735, "mainline_cover_pct": 2.96,
+    }
+    detail = {d["key"]: d for d in compute(metrics, None)["detail"]}
+
+    index_term = detail["index"]["terms"][0]
+    assert index_term["value_text"] == "-0.95%"
+    assert index_term["range_text"] == "-2.50% ~ +2.50%"
+
+    profit = {t["key"]: t for t in detail["profit"]["terms"]}
+    assert profit["up_pct"]["value_text"] == "61.0%"
+    assert profit["avg_pct"]["value_text"] == "+1.23%"   # 小数比例 → 百分比
+    assert profit["avg_pct"]["range_text"] == "-2.00% ~ +2.00%"
+
+    money = {t["key"]: t for t in detail["money"]["terms"]}
+    assert money["avg_vol_ratio"]["value_text"] == "1.86"   # 倍数不加 %
+    assert money["avg_vol_ratio"]["range_text"] == "0.60 ~ 1.80"
+
+    speculation = {t["key"]: t for t in detail["speculation"]["terms"]}
+    assert speculation["limit_up"]["value_text"] == "52 家"
+    assert speculation["max_boards"]["value_text"] == "4 板"
+
+    mainline = {t["key"]: t for t in detail["mainline"]["terms"]}
+    assert mainline["mainline_avg"]["value_text"] == "+7.35%"
+
+
+def test_detail_omits_missing_metrics() -> None:
+    """指标缺失时该子项不出现 (不当作 0): 全缺 → 中性 50, 部分缺 → 只留有的那个。"""
+    res = compute({"up_pct": 61.0}, None)
+    detail = {d["key"]: d for d in res["detail"]}
+    assert detail["index"]["terms"] == []
+    assert detail["index"]["value"] == 50
+    # 赚钱还剩上涨占比一项, 权重在维度内归一化后即为该维度分
+    assert [t["key"] for t in detail["profit"]["terms"]] == ["up_pct"]
+    assert detail["profit"]["value"] == 68
