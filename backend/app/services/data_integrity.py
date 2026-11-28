@@ -128,11 +128,18 @@ def _partition_problem(
             if not deep:
                 continue
             if not set(DAILY_REQUIRED).issubset(parquet.schema.names):
-                bad.append(path.name)
-                reasons.append("日K字段不完整")
-                unknown_symbols = True
-                continue
-            columns = [*DAILY_REQUIRED, *(["amount"] if "amount" in parquet.schema.names else [])]
+                # 历史分区只把日期写在目录名 (date=YYYY-MM-DD), 文件内无 date 列。
+                # 读取路径靠 hive 分区补列, 深检也必须同等对待, 否则会把
+                # 2011-2016 这类正常历史分区整片误判成"字段不完整"。
+                absent = set(DAILY_REQUIRED) - set(parquet.schema.names)
+                if absent != {"date"}:
+                    bad.append(path.name)
+                    reasons.append("日K字段不完整")
+                    unknown_symbols = True
+                    continue
+            columns = [c for c in DAILY_REQUIRED if c in parquet.schema.names]
+            if "amount" in parquet.schema.names:
+                columns.append("amount")
             for batch in parquet.iter_batches(batch_size=65536, columns=columns):
                 invalid = invalid_daily_rows(pl.from_arrow(batch), day)
                 if not invalid.is_empty():

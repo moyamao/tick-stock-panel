@@ -19,9 +19,19 @@ DAILY_REQUIRED = ("symbol", "date", "open", "high", "low", "close", "volume")
 def _daily_validation(
     frame: pl.DataFrame, day: date | None
 ) -> tuple[pl.DataFrame, dict[str, pl.Expr]]:
-    """数值判据同时用于拦截与错误说明, 停牌零价沿用现有规则。"""
-    if not set(DAILY_REQUIRED).issubset(frame.columns):
+    """数值判据同时用于拦截与错误说明, 停牌零价沿用现有规则。
+
+    历史上游写入的分区把日期只编码在目录名 (date=YYYY-MM-DD) 上, 文件内没有
+    date 列; 这类文件由调用方把分区日期传进 day, 直接补列后仍按同一判据校验,
+    不能判成"字段不完整"。
+    """
+    missing = set(DAILY_REQUIRED) - set(frame.columns)
+    if missing and missing != {"date"}:
         raise ValueError("日K字段不完整")
+    if "date" in missing:
+        if day is None:
+            raise ValueError("日K字段不完整")
+        frame = frame.with_columns(pl.lit(day, dtype=pl.Date).alias("date"))
     frame = frame.with_columns(
         pl.col("symbol").cast(pl.String, strict=False),
         pl.col("date").cast(pl.Date, strict=False),
