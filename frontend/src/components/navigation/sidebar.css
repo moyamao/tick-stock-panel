@@ -98,6 +98,51 @@ html.dark :is(.tsp-sidebar, .tsp-nav-flyout, .tsp-sidebar-trigger) {
   scrollbar-color: var(--sidebar-line) transparent;
 }
 
+/* 市场切换 (A股 / 美股) —— 固定在侧栏头部下方, 不随菜单滚动 */
+.tsp-market-switch {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 2px;
+  margin: 0 8px 6px;
+  padding: 2px;
+  border: 1px solid var(--sidebar-line);
+  border-radius: 6px;
+  background: var(--sidebar-panel);
+}
+
+.tsp-market-switch--rail {
+  width: 34px;
+  flex-direction: column;
+  margin-inline: auto;
+}
+
+.tsp-market-switch-item {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 26px;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border-radius: 4px;
+  color: var(--sidebar-note);
+  font-size: 0.75rem;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  transition: background-color 140ms var(--sidebar-ease), color 140ms var(--sidebar-ease);
+}
+
+.tsp-market-switch-item:hover {
+  background: var(--sidebar-hover);
+  color: hsl(var(--fg-primary));
+}
+
+.tsp-market-switch-item[aria-current='page'] {
+  background: var(--sidebar-select);
+  color: var(--sidebar-accent);
+  font-weight: 600;
+}
+
 .tsp-sidebar-tools {
   flex: none;
   margin-inline: 8px;

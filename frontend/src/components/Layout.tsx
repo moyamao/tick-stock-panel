@@ -33,6 +33,7 @@ import { seedHiddenForNewUser } from '@/lib/navOrder'
 import { navPageIds, resolveNavLayout, visibleNavLayout, type NavGroup } from '@/lib/navLayout'
 import { getNavigationEntries, type NavigationEntry } from '@/lib/navigation'
 import { NavFolder } from './navigation/NavFolder'
+import { MarketSwitch } from './navigation/MarketSwitch'
 import {
   Activity,
   Settings,
@@ -835,6 +836,8 @@ export function Layout() {
             </button>
           )}
         </div>
+
+        <MarketSwitch rail={railMode} />
 
         <div className="tsp-sidebar-scroller">
           {!railMode && (

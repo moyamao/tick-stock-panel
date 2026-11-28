@@ -20,6 +20,8 @@ export const CORE_NAVIGATION: NavigationEntry[] = [
   { id: '/factors', label: '因子', icon: IconFactors },
   { id: '/backtest', label: '回测', icon: IconBacktest },
   { id: '/indices', label: '指数', icon: IconIndices },
+  // 美股 /us 不占导航项 —— 由侧栏顶部「A股 | 美股」市场切换器承载,
+  // 否则同一入口在侧栏出现两次。路由本身仍可直接访问。
   { id: '/data', label: '数据', icon: IconData },
 ].map(x => ({ ...x, to: x.id, type: 'builtin', visible: true, arch: 'core' }))
 
