@@ -59,6 +59,12 @@ export const QK = {
   overviewMarket: (asOf?: string) => ['overview-market', asOf ?? 'latest'] as const,
   indexQuotes:    ['index-quotes'] as const,
 
+  // 美股 (旁挂页)
+  usOverview:     ['us-overview'] as const,
+  usKline:        (symbol: string, days: number) => ['us-kline', symbol, days] as const,
+  usIntraday:     (symbol: string) => ['us-intraday', symbol] as const,
+  usTick:         (symbol: string) => ['us-tick', symbol] as const,
+
   // Watchlist
   watchlist:            ['watchlist'] as const,
   watchlistGroups:      ['watchlist-groups'] as const,

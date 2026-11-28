@@ -50,6 +50,7 @@ from app.api import (
     strategy,
     strategy_pool,
     task_registry,
+    us,
     watchlist,
 )
 from app.api import auth as auth_api
@@ -735,6 +736,7 @@ app.include_router(engine_jobs.router)
 app.include_router(financials.router)
 app.include_router(stock_analysis.router)
 app.include_router(market_recap.router)
+app.include_router(us.router)
 app.include_router(settings_api.router)
 app.include_router(upgrade_guard_api.router)
 app.include_router(strategy.router)

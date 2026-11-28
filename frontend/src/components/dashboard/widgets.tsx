@@ -102,10 +102,13 @@ export function DistributionBars({ rows }: { rows: OverviewMarket['distribution'
 // ===== 情绪雷达 (手写 SVG) =====
 // 顶点可 hover: 浮层给出该维度的逐子项构成 (实际值 → 归一化分),
 // 回答「这个顶点为什么是 31 分」。明细由后端 emotion.dimensions 提供。
-export function EmotionRadar({ radar, score, detail }: {
+export function EmotionRadar({ radar, score, detail, height = 224 }: {
   radar: OverviewMarket['radar']
   score: number
   detail?: EmotionDimensionDetail[]
+  /** 图形高度(px): A 股看板用默认 224, 美股情绪卡按卡片密度传更小的值。
+   *  用数值而非 tailwind 类名 —— 动态拼接的类名 JIT 扫不到, 会静默失效。 */
+  height?: number
 }) {
   const size = 240
   const cx = size / 2
@@ -164,7 +167,8 @@ export function EmotionRadar({ radar, score, detail }: {
       <svg
         ref={svgRef}
         viewBox={`0 0 ${size} ${size}`}
-        className="h-56 w-full"
+        className="w-full"
+        style={{ height }}
         role="img"
         aria-label={`情绪雷达：总分 ${score}。悬停各顶点可看该维度的构成。`}
       >

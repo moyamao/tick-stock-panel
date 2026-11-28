@@ -2935,9 +2935,439 @@ export interface LabReport {
   }
 }
 
+// ===== 美股看盘 (旁挂页, 与 A 股链路无关) =====
+
+export interface UsQuoteRow {
+  symbol: string
+  name: string
+  market: string
+  price: number | null
+  change_pct: number | null
+  change: number | null
+  open: number | null
+  high: number | null
+  low: number | null
+  prev_close: number | null
+  volume: number | null
+  /** 东财美股 amount 单位是美元 */
+  amount: number | null
+  turnover_rate: number | null
+  market_cap: number | null
+  float_market_cap: number | null
+  quote_ts: number | null
+}
+
+export interface UsIndexTile extends UsQuoteRow {
+  code: string
+  /** 罗素2000 用 IWM 代理, 前端需要标注 */
+  proxy: boolean
+}
+
+export interface UsBreadth {
+  total: number
+  up: number
+  down: number
+  flat: number
+  up_pct: number | null
+}
+
+/**
+ * 大中盘动量取样, 供情绪雷达「动量」维使用。
+ * 涨跌幅榜头部被微盘妖股占满, 因此后端按市值/成交额过滤后取每侧中位数 —
+ * 与 rankings 里的原始榜单不是同一批标的, 不要混用。
+ */
+export interface UsSentimentSample {
+  gain_pct: number | null
+  lose_pct: number | null
+  mid_pct: number | null
+  n_gain: number
+  n_lose: number
+  min_market_cap: number
+  min_amount: number
+}
+
+/**
+ * 指数成交量 vs 近 20 日均量, 对应 A 股看板的「量能水位」。
+ * 分子分母同源于腾讯 (东财 100.NDX 的 f5 是纳指综合量级, 混用会得出假放量),
+ * 因此有几分钟延迟; 罗素2000 是 ETF, 无历史均量, 不在样本内。
+ */
+export interface UsVolumeStatItem {
+  code: string
+  name: string
+  date: string
+  /** 最新 bar 是否为当日; 周末/节假日为 false, 此时它已是完整交易日 */
+  is_today: boolean
+  volume: number
+  baseline: number
+  days: number
+  /** 今日量 ÷ 20日均量 */
+  ratio: number
+  /** 按已过时段还原的节奏倍数, 盘中才有意义; 前 8% 时段为 null */
+  pace_ratio: number | null
+}
+
+export interface UsVolumeStats {
+  as_of: string
+  state: string
+  /** 已过交易时段百分比 (半日市会被截到真实收盘点) */
+  session_pct: number
+  session_minutes: number | null
+  half_day: boolean
+  baseline_days: number
+  basis: string
+  items: UsVolumeStatItem[]
+  avg_ratio: number | null
+  errors: Record<string, string>
+}
+
+/**
+ * 全市场换手率 / 量比 / 60日趋势分布, 对应 A 股看板的「活跃换手」「趋势强度」。
+ * 一次全量扫描 5,541 只得到, 不是榜单取样。
+ * 注意 `trend.up60_pct` 是「60日涨幅>0 的占比」, 不是「站上 MA60」——
+ * 后者要逐只算均线, 免费源没有现成字段。
+ */
+export interface UsActivityStats {
+  as_of: string
+  total: number
+  turnover: {
+    median: number | null
+    high_count: number
+    high_pct: number | null
+    threshold: number
+    n: number
+  }
+  vol_ratio: {
+    median: number | null
+    high_pct: number | null
+    low_pct: number | null
+    /** 半日市时量比已按已过时段还原成全天等效 */
+    adjusted: boolean
+    n: number
+  }
+  /** 当日涨跌分布: 中位涨跌幅与 ±5% 异动家数 */
+  today: {
+    median: number | null
+    up5_count: number
+    down5_count: number
+    up5_pct: number | null
+    down5_pct: number | null
+    threshold: number
+    n: number
+  }
+  trend: {
+    up60_pct: number | null
+    strong60_pct: number | null
+    deep60_pct: number | null
+    ytd_up_pct: number | null
+    median60: number | null
+    buckets: { lo: number | null; hi: number | null; count: number; pct: number | null }[]
+    n: number
+  }
+  state: string | null
+  half_day: boolean
+}
+
+/**
+ * 加权 vs 等权背离 —— 判断「真普涨」还是「少数大票拉指数」。
+ * 加权用全市场市值权重 (微盘权重趋零), 等权只取市值 ≥ equal_min_cap 的样本,
+ * 两端口径对齐后才谈得上「背离」。
+ */
+export interface UsDispatchContrib {
+  symbol: string
+  name: string
+  pct: number
+  /** 对加权涨跌幅的贡献, 百分点 */
+  contrib: number
+  cap_b: number
+}
+
+export interface UsDispatchStats {
+  as_of: string
+  n: number
+  equal_n: number
+  equal_min_cap: number
+  total_cap_b: number | null
+  weighted_pct: number | null
+  equal_pct: number | null
+  median_pct: number
+  /** 加权 − 等权, 正值 = 大票跑赢 (窄幅上涨) */
+  divergence: number | null
+  /** 上涨个股占总市值的比例 */
+  cap_up_pct: number | null
+  /** 上涨个股占家数的比例 */
+  count_up_pct: number
+  top: UsDispatchContrib[]
+  bottom: UsDispatchContrib[]
+  top10_contrib: number | null
+  bottom10_contrib: number | null
+}
+
+/** VIX 与期限结构, 来自 CBOE 官方延迟 15 分钟数据。 */
+export interface UsVolatilityStats {
+  as_of: string
+  source: string
+  vix: {
+    last: number
+    prev: number | null
+    change: number | null
+    change_pct: number | null
+    high: number | null
+    low: number | null
+    /** 近 20 个交易日均值 (不含当日) */
+    ma20: number | null
+    /** 当前值在近一年收盘中的分位 */
+    pct_1y: number | null
+    high_1y: number | null
+    low_1y: number | null
+    quote_time: string | null
+  }
+  term: {
+    vix: number
+    vix9d: number | null
+    vix3m: number | null
+    /** VIX / VIX3M, ≥1.05 倒挂(恐慌), <0.98 正价差(平静) */
+    ratio: number | null
+    state: string | null
+    label: string
+  }
+  vvix: number | null
+  history_days: number
+  /** 前收来源: cboe_history / sina_fallback / unavailable */
+  prev_source: string
+  errors: Record<string, string>
+}
+
+/**
+ * 52 周位置 —— 市值前 300 只逐只算, 后台加载, 冷启动先返回 pending。
+ * 均线周期用美股惯例 20/50/200。
+ */
+export interface UsPositionStats {
+  pending: boolean
+  as_of?: string
+  universe: number
+  scanned?: number
+  progress?: number
+  total?: number
+  window_days?: number
+  pos_median?: number | null
+  pos_buckets?: { lo: number; hi: number | null; count: number; pct: number | null }[]
+  dd_median?: number | null
+  deep_dd_pct?: number | null
+  near_high_pct?: number | null
+  above?: {
+    ma20: number | null
+    ma50: number | null
+    ma200: number | null
+    ma20_n: number
+    ma50_n: number
+    ma200_n: number
+  }
+  date?: string | null
+  error?: string | null
+}
+
+/**
+ * CNN Business 恐慌贪婪指数 —— 7 项子指标等权合成的 0~100 分数。
+ * 与 VIX 的区别: VIX 只看隐含波动率一个维度, 这个是合成情绪, 两者背离时更有信息量。
+ * 注意 0 = 极度恐慌、100 = 极度贪婪, 与「涨=红」的方向一致 (贪婪偏高用红)。
+ */
+export interface UsFearGreed {
+  as_of: string | null
+  source: string
+  score: number
+  rating: string | null
+  rating_cn: string
+  prev_close: number | null
+  prev_1w: number | null
+  prev_1m: number | null
+  prev_1y: number | null
+  /** 当前分数在近一年(252 点)中的分位 */
+  pct_1y: number | null
+  high_1y: number | null
+  low_1y: number | null
+  indicators: {
+    key: string
+    label: string
+    score: number
+    rating: string | null
+    rating_cn: string
+  }[]
+}
+
+/**
+ * QQQ / SPY 自身的均线站位 —— 与 52 周卡里的「全市场个股站上均线占比」互补:
+ * 那个看广度, 这个看指数本身的趋势位置。
+ */
+export interface UsIndexMa {
+  symbol: string
+  name: string
+  last: number
+  change_pct: number | null
+  date: string | null
+  ma20: number | null
+  ma50: number | null
+  /** 现价相对 MA 的偏离, % */
+  dev20: number | null
+  dev50: number | null
+}
+
+/** QQQ / SPY 成分股里站上自身 MA20 / MA50 的家数与占比 */
+export interface UsConstituentGroup {
+  symbol: string
+  name: string
+  /** 名单家数 */
+  total: number
+  /** 拿到有效日K的家数 */
+  scanned: number
+  ma20_up: number
+  ma20_base: number
+  ma20_pct: number | null
+  ma50_up: number
+  ma50_base: number
+  ma50_pct: number | null
+}
+
+export interface UsConstituentBreadth {
+  pending?: boolean
+  progress?: number
+  total?: number
+  error?: string | null
+  as_of?: string
+  date?: string | null
+  window?: number
+  /** official = 官方持仓文件; cap_proxy = 官方不可用, 退化成市值前 N 近似 */
+  source?: string
+  scanned?: number
+  groups?: UsConstituentGroup[]
+}
+
+export interface UsOverview {
+  as_of: string
+  source: string
+  market: UsMarketState
+  indices: UsIndexTile[]
+  /** 涨跌家数在后台二分计算, 首次请求可能为 null */
+  breadth: UsBreadth | null
+  /** 过滤微盘后的动量取样; 失败时为 null */
+  sentiment?: UsSentimentSample | null
+  /** 量能对比; 失败时为 null */
+  volume_stats?: UsVolumeStats | null
+  /** 换手率/量比/60日趋势分布; 失败时为 null */
+  activity?: UsActivityStats | null
+  /** 加权 vs 等权背离 */
+  dispatch?: UsDispatchStats | null
+  /** VIX 与期限结构 */
+  volatility?: UsVolatilityStats | null
+  /** CNN 恐慌贪婪指数; 被风控挡或未返回时为 null */
+  fear_greed?: UsFearGreed | null
+  /** QQQ / SPY 自身均线站位 */
+  index_ma?: UsIndexMa[]
+  /** QQQ / SPY 成分股的均线广度 */
+  constituent?: UsConstituentBreadth | null
+  /** 52周位置; 冷启动时为 pending 状态 */
+  position?: UsPositionStats | null
+  rankings: {
+    gainers: UsQuoteRow[]
+    losers: UsQuoteRow[]
+    turnover: UsQuoteRow[]
+    volume: UsQuoteRow[]
+  }
+  errors: Record<string, string>
+  took_ms: number
+}
+
+export interface UsBar {
+  date: string
+  open: number
+  high: number
+  low: number
+  close: number
+  volume: number
+  amount: number | null
+  change_pct?: number | null
+  /** 由当日实时报价拼出的「进行中」日线, 盘中最后一条 */
+  live?: boolean
+}
+
+export interface UsKline {
+  symbol: string
+  name: string
+  source: string
+  live_bar: boolean
+  bars: UsBar[]
+}
+
+/** 分时点: 美股 09:30-16:00 共 390 分钟, time 为美东墙钟 "HH:MM"。 */
+export interface UsIntradayBar {
+  time: string
+  datetime: string
+  price: number
+  volume: number
+  amount: number
+  avg: number
+  cum_volume: number
+  cum_amount: number
+}
+
+export interface UsIntraday {
+  symbol: string
+  name: string
+  date: string
+  prev_close: number | null
+  open: number
+  high: number
+  low: number
+  price: number
+  change_pct: number | null
+  change: number | null
+  volume: number
+  amount: number
+  avg: number
+  bars: UsIntradayBar[]
+  source: string
+  quote_time: string
+  total_minutes: number
+  market?: UsMarketState
+}
+
+export interface UsMarketState {
+  state: 'open' | 'pre' | 'post' | 'closed'
+  label: string
+  et_time: string
+  et_date: string
+}
+
+/** 腾讯逐笔报价, 带报价时间戳。 */
+export interface UsTick {
+  symbol: string
+  name: string
+  price: number | null
+  prev_close: number | null
+  open: number | null
+  high: number | null
+  low: number | null
+  volume: number | null
+  amount: number | null
+  change_pct: number | null
+  quote_time: string
+}
+
 // ===== API surface =====
 export const api = {
   health: () => request<{ status: string; version: string; mode: string }>('/health'),
+
+  usOverview: () => request<UsOverview>('/api/us/overview', { quiet: true }),
+  usKline: (symbol: string, days = 180) =>
+    request<UsKline>(`/api/us/kline?symbol=${encodeURIComponent(symbol)}&days=${days}`, { quiet: true }),
+  usQuote: (symbols: string[]) =>
+    request<{ rows: UsQuoteRow[] }>(`/api/us/quote?symbols=${encodeURIComponent(symbols.join(','))}`, { quiet: true }),
+  usIntraday: (symbol: string) =>
+    request<UsIntraday>(`/api/us/intraday?symbol=${encodeURIComponent(symbol)}`, { quiet: true }),
+  usTick: (symbols: string[]) =>
+    request<{ rows: UsTick[]; as_of: UsMarketState }>(
+      `/api/us/tick?symbols=${encodeURIComponent(symbols.join(','))}`,
+      { quiet: true },
+    ),
 
   engineJobSchema: () => request<Record<string, unknown>>('/api/engine-jobs/schema'),
   engineInputs: () => request<EngineInputCatalog>('/api/engine-jobs/inputs', { quiet: true }),
