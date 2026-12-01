@@ -3273,6 +3273,12 @@ export interface UsOverview {
     volume: UsQuoteRow[]
   }
   errors: Record<string, string>
+  /** 上游失败后回退到上次成功值的区块, 这些区块的数字不是当前时刻的 */
+  stale?: string[]
+  /** 有任一区块失败; 页面仍可用, 只是这些区块降级 */
+  degraded?: boolean
+  /** 全市场扫描的来源: tencent (主源) / eastmoney (降级) */
+  scan_source?: 'tencent' | 'eastmoney' | null
   took_ms: number
 }
 

@@ -115,6 +115,9 @@ export function EmotionRadar({ radar, score, detail, height = 224 }: {
   const cy = size / 2
   const maxR = 78
   const color = scoreColorValue(score)
+  // 顶点文字在 SVG 里会跟着 viewBox 一起缩放: 卡片压矮后 10px 只剩 7px 看不清。
+  // 按 240/height 反向放大字号, 屏幕上恒定 ~10px; 上限 1.6 倍, 再高就会互相压住。
+  const labelPx = Math.round(10 * Math.max(1, Math.min(1.6, 240 / height)))
   const svgRef = useRef<SVGSVGElement | null>(null)
   // x/y/w/h 为容器像素坐标 (悬停时用 getBoundingClientRect 现算, 不引 ResizeObserver)
   const [hover, setHover] = useState<{ idx: number; x: number; y: number; w: number; h: number } | null>(null)
@@ -224,7 +227,8 @@ export function EmotionRadar({ radar, score, detail, height = 224 }: {
               <circle cx={p.lx} cy={p.ly + 1} r="13" fill="transparent" />
               <text
                 x={p.lx} y={p.ly + 4} textAnchor="middle"
-                className={cn('text-[10px] font-medium', hover?.idx === i ? 'fill-foreground' : 'fill-secondary')}
+                className={cn('font-medium', hover?.idx === i ? 'fill-foreground' : 'fill-secondary')}
+                style={{ fontSize: labelPx }}
               >
                 {p.label}
               </text>

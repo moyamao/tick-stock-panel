@@ -20,9 +20,12 @@ from app.services.us_market import US_TZ
 def _clear_cache():
     um._cache.clear()
     um._secid_cache.clear()
+    # 熔断状态是全局的: 不清会让后面的用例静默走短路分支, 变成假绿
+    um._em_state.update(streak=0, until=0.0, cool=um._EM_COOLDOWN)
     yield
     um._cache.clear()
     um._secid_cache.clear()
+    um._em_state.update(streak=0, until=0.0, cool=um._EM_COOLDOWN)
 
 
 def _row(
@@ -63,65 +66,65 @@ def test_secid_maps_known_index_code_without_network():
     assert um._secid("IWM") == "107.IWM"
 
 
+def _mkt(code: str, pct: float, *, price: float | None = None,
+         amount: float = 1e8, cap: float = 1e9, volume: float = 1e6) -> dict:
+    """构造一行全市场数据 (东财 f 字段口径, 且 f3 与 f2/f18 自洽)。
+
+    与 `_row` 的区别: `_row` 故意把 f3 填成 999 用来验证 `_quote_row` 不信 f3;
+    全市场扫描的几个统计函数 (榜单/涨跌家数/情绪取样) 直接读 f3, 所以这里必须自洽。
+    """
+    prev = price / (1 + pct / 100.0) if price is not None else 100.0
+    last = price if price is not None else prev * (1 + pct / 100.0)
+    return {
+        "f2": last, "f3": pct, "f5": volume, "f6": amount, "f8": 1.0,
+        "f12": code, "f13": 105, "f14": code, "f18": prev, "f20": cap, "f21": cap,
+    }
+
+
 def test_ranking_filters_penny_and_illiquid(monkeypatch):
     rows = [
-        _row("PENNY", 0.4, 0.2),            # 股价 < $1
-        _row("THIN", 5.0, 4.0, amount=1e5),  # 成交额 < $2M
-        _row("GOOD1", 10.0, 9.0),
-        _row("GOOD2", 20.0, 18.0),
+        _mkt("PENNY", 100.0, price=0.4),            # 股价 < $1
+        _mkt("THIN", 25.0, price=5.0, amount=1e5),  # 成交额 < $2M
+        _mkt("GOOD1", 11.1, price=10.0),
+        _mkt("GOOD2", 11.1, price=20.0),
     ]
-    monkeypatch.setattr(
-        um, "_rank_page",
-        lambda page, size, fid, order: (len(rows), rows) if page == 1 else (len(rows), []),
-    )
+    monkeypatch.setattr(um, "_all_market_rows", lambda: rows)
     out = um.ranking("gainers")
     assert [r["symbol"] for r in out] == ["GOOD1", "GOOD2"]
 
 
-def test_ranking_pages_until_limit(monkeypatch):
-    """第一页全是仙股时, 必须继续翻页, 不能返回空榜。"""
-    page1 = [_row(f"P{i}", 0.5, 0.4) for i in range(100)]
-    page2 = [_row(f"G{i}", 30.0, 25.0) for i in range(100)]
-
-    def fake(page, size, fid, order):
-        return 200, (page1 if page == 1 else page2)
-
-    monkeypatch.setattr(um, "_rank_page", fake)
+def test_ranking_sorts_full_universe_not_just_first_pages(monkeypatch):
+    """榜单从全量排序: 第 101 名开始的强势股也要能上榜 (旧实现只翻 4 页会漏)。"""
+    rows = [_mkt(f"P{i}", 0.5, price=0.5) for i in range(100)]
+    rows += [_mkt(f"G{i}", 30.0 - i, price=30.0) for i in range(100)]
+    monkeypatch.setattr(um, "_all_market_rows", lambda: rows)
     out = um.ranking("gainers")
     assert len(out) == 30
     assert out[0]["symbol"] == "G0"
+    assert out[0]["change_pct"] == pytest.approx(30.0)
 
 
-def _breadth_page_source(values: list[float]):
-    total = len(values)
-
-    def fake(page: int, size: int, fid: str, order: int):
-        start = (page - 1) * size
-        chunk = values[start:start + size]
-        return total, [{"f3": v, "f12": f"S{i}", "f14": "x"} for i, v in enumerate(chunk)]
-
-    return fake
-
-
-def test_breadth_counts_across_partial_page(monkeypatch):
-    """零轴落在一页的中间: 必须从该页开始累加, 而不是从上一页。"""
-    values = ([5.0] * 100) + ([1.0] * 100) + ([0.5] * 60) + ([0.0] * 40) + ([-2.0] * 50)
-    monkeypatch.setattr(um, "_rank_page", _breadth_page_source(values))
+def test_breadth_counts_from_full_rows(monkeypatch):
+    """零轴两侧直接计数, 不再依赖分页二分。"""
+    rows = ([_mkt(f"U{i}", 5.0) for i in range(100)]
+            + [_mkt(f"u{i}", 1.0) for i in range(100)]
+            + [_mkt(f"f{i}", 0.0) for i in range(40)]
+            + [_mkt(f"D{i}", -2.0) for i in range(50)])
+    monkeypatch.setattr(um, "_all_market_rows", lambda: rows)
     out = um.compute_breadth()
-    assert out["total"] == 350
-    assert out["up"] == 260
+    assert out["total"] == 290
+    assert out["up"] == 200
     assert out["flat"] == 40
     assert out["down"] == 50
-    assert out["up_pct"] == pytest.approx(74.29, abs=0.01)
+    assert out["up_pct"] == pytest.approx(68.97, abs=0.01)
 
 
 def test_breadth_handles_all_up_and_all_down(monkeypatch):
-    monkeypatch.setattr(um, "_rank_page", _breadth_page_source([3.0] * 240))
+    monkeypatch.setattr(um, "_all_market_rows", lambda: [_mkt(f"S{i}", 3.0) for i in range(240)])
     out = um.compute_breadth()
     assert (out["up"], out["flat"], out["down"]) == (240, 0, 0)
 
-    um._cache.clear()
-    monkeypatch.setattr(um, "_rank_page", _breadth_page_source([-3.0] * 240))
+    monkeypatch.setattr(um, "_all_market_rows", lambda: [_mkt(f"S{i}", -3.0) for i in range(240)])
     out = um.compute_breadth()
     assert (out["up"], out["flat"], out["down"]) == (0, 0, 240)
 
@@ -252,29 +255,20 @@ def test_daily_from_tencent_reads_open_close_high_low_order(monkeypatch):
 
 
 # ── 情绪动量取样: 必须剔掉微盘妖股 ─────────────────────────────────────
-def _two_sided_source(gain_rows, lose_rows):
-    def fake(page: int, size: int, fid: str, order: int):
-        rows = gain_rows if order == 1 else lose_rows
-        return len(rows), (rows if page == 1 else [])
-    return fake
-
-
 def test_sentiment_sample_drops_micro_cap_rockets(monkeypatch):
     """涨幅榜头部常被市值几千万的微盘股占满 (实测前 20 只中位市值 0.03B、前 10 均值
     +64%), 直接用均值会把动量维顶到 100。过滤市值后取中位数才代表主流资金。"""
-    gain = [
-        _row("TINY1", 3.0, 1.0, cap=5e7),      # +200%, 市值 $50M → 必须剔
-        _row("TINY2", 2.2, 1.0, cap=8e7),      # +120%, 市值 $80M → 必须剔
-        _row("MID1", 110.0, 100.0, cap=3e9),   # +10%
-        _row("MID2", 108.0, 100.0, cap=5e9),   # +8%
-        _row("MID3", 104.0, 100.0, cap=4e9),   # +4%
+    rows = [
+        _mkt("TINY1", 200.0, cap=5e7),      # +200%, 市值 $50M → 必须剔
+        _mkt("TINY2", 120.0, cap=8e7),      # +120%, 市值 $80M → 必须剔
+        _mkt("MID1", 10.0, cap=3e9),
+        _mkt("MID2", 8.0, cap=5e9),
+        _mkt("MID3", 4.0, cap=4e9),
+        _mkt("DN1", -5.0, cap=4e9),
+        _mkt("DN2", -3.0, cap=6e9),
+        _mkt("DN3", -2.0, cap=3e9),
     ]
-    lose = [
-        _row("DN1", 95.0, 100.0, cap=4e9),     # -5%
-        _row("DN2", 97.0, 100.0, cap=6e9),     # -3%
-        _row("DN3", 98.0, 100.0, cap=3e9),     # -2%
-    ]
-    monkeypatch.setattr(um, "_rank_page", _two_sided_source(gain, lose))
+    monkeypatch.setattr(um, "_all_market_rows", lambda: rows)
 
     out = um.sentiment_sample()
     assert out["n_gain"] == 3
@@ -286,13 +280,13 @@ def test_sentiment_sample_drops_micro_cap_rockets(monkeypatch):
 
 def test_sentiment_sample_drops_illiquid_mid_caps(monkeypatch):
     """有市值但没成交量的中盘股同样剔除 —— 无量拉升不代表主流资金。"""
-    gain = [
-        _row("THIN", 130.0, 100.0, cap=5e9, amount=1e6),  # 成交额 $1M < 2000 万
-        _row("OK1", 110.0, 100.0, cap=3e9, amount=5e7),
-        _row("OK2", 105.0, 100.0, cap=3e9, amount=5e7),
-        _row("OK3", 102.0, 100.0, cap=3e9, amount=5e7),
+    rows = [
+        _mkt("THIN", 30.0, cap=5e9, amount=1e6),  # 成交额 $1M < 2000 万
+        _mkt("OK1", 10.0, cap=3e9, amount=5e7),
+        _mkt("OK2", 5.0, cap=3e9, amount=5e7),
+        _mkt("OK3", 2.0, cap=3e9, amount=5e7),
     ]
-    monkeypatch.setattr(um, "_rank_page", _two_sided_source(gain, []))
+    monkeypatch.setattr(um, "_all_market_rows", lambda: rows)
 
     out = um.sentiment_sample()
     assert out["n_gain"] == 3
@@ -301,11 +295,19 @@ def test_sentiment_sample_drops_illiquid_mid_caps(monkeypatch):
     assert out["mid_pct"] is None        # 两侧缺一 → 不给中点, 避免半截结论
 
 
+def test_sentiment_sample_ignores_negative_in_gain_side(monkeypatch):
+    """全市场普跌时涨榜不能拿绿盘充数 —— 只收 pct > 0 的样本。"""
+    rows = [_mkt(f"N{i}", -1.0 * (i + 1), cap=5e9, amount=5e7) for i in range(10)]
+    monkeypatch.setattr(um, "_all_market_rows", lambda: rows)
+    out = um.sentiment_sample()
+    assert out["gain_pct"] is None
+    assert out["lose_pct"] is not None
+
+
 def test_sentiment_sample_requires_minimum_symbols(monkeypatch):
     """样本不足 3 只时返回 None, 由前端按中性处理, 不能用 1~2 只编出一个分数。"""
-    gain = [_row("ONLY", 110.0, 100.0, cap=3e9)]
-    lose = [_row("DN", 95.0, 100.0, cap=3e9)]
-    monkeypatch.setattr(um, "_rank_page", _two_sided_source(gain, lose))
+    rows = [_mkt("ONLY", 10.0, cap=3e9), _mkt("DN", -5.0, cap=3e9)]
+    monkeypatch.setattr(um, "_all_market_rows", lambda: rows)
 
     out = um.sentiment_sample()
     assert out["n_gain"] == 1
@@ -838,3 +840,222 @@ def test_position_returns_pending_while_scanning(monkeypatch):
     assert out["pending"] is True
     assert out["universe"] == um._POSITION_UNIVERSE
     um._position_state["pending"] = False
+
+
+# ===== 东财限流时的降级链路 =====
+# 2026-11-30 实测: 东财按 IP 掐掉 push2 后, 所有 /api/qt/* 都回
+# RemoteDisconnected, 原来 overview 会把这些异常拼成一句 503 让整页黑屏。
+# 下面三处是替代路径, 必须保证「东财挂了不等于页面挂了」。
+
+
+def _tx_line(code: str, name: str, price: float, prev: float, pct: float) -> str:
+    fields = [""] * 40
+    fields[0] = "200"
+    fields[1] = name
+    fields[2] = code
+    fields[3] = f"{price}"
+    fields[4] = f"{prev}"
+    fields[5] = f"{price}"
+    fields[6] = "1000"
+    fields[30] = "2026-11-27 13:38:39"
+    fields[31] = f"{price - prev:.2f}"
+    fields[32] = f"{pct:.2f}"
+    fields[33] = f"{price}"
+    fields[34] = f"{prev}"
+    return f'v_{code.split(".")[0]}="' + "~".join(fields) + '";'
+
+
+def _tx_index_payload() -> str:
+    return "\n".join([
+        _tx_line("usINX", "标普500", 7297.49, 7182.78, 1.60),
+        _tx_line("usNDX", "纳斯达克100", 26726.39, 26046.90, 2.61),
+        _tx_line("usDJI", "道琼斯", 50774.94, 50182.95, 1.18),
+        _tx_line("usIWM", "罗素2000ETF-iShares", 273.79, 268.87, 1.83),
+    ])
+
+
+def test_indices_falls_back_to_tencent(monkeypatch):
+    """东财不通时四只指数必须仍在, 且标注来源, 否则首行与侧栏一起空白。"""
+
+    def reset(*_a, **_k):
+        raise ConnectionResetError("Remote end closed connection without response")
+
+    monkeypatch.setattr(um, "_indices_from_eastmoney", reset)
+    monkeypatch.setattr(um, "_http_text", lambda *a, **k: _tx_index_payload())
+    out = um.indices()
+    assert [r["code"] for r in out] == ["SPX", "NDX", "DJIA", "IWM"]
+    assert all(r["source"] == "tencent" for r in out)
+    assert out[0]["price"] == pytest.approx(7297.49)
+    assert out[0]["change_pct"] == pytest.approx(1.60)
+    assert out[3]["proxy"] is True
+
+
+def test_indices_falls_back_to_last_good_snapshot(monkeypatch):
+    """两个源都挂时回退上次成功值, 而不是抛错让 overview 记一笔空。"""
+
+    def reset(*_a, **_k):
+        raise ConnectionResetError("reset")
+
+    monkeypatch.setattr(um, "_indices_from_eastmoney", reset)
+    monkeypatch.setattr(um, "_indices_from_tencent", reset)
+    um._cache_put("indices", [{"code": "SPX", "price": 7000.0}])
+    out = um.indices()
+    assert out == [{"code": "SPX", "price": 7000.0}]
+
+
+def test_em_json_opens_circuit_after_repeated_resets(monkeypatch):
+    """连续重置后必须短路 —— 否则每轮 overview 13 个区块各重试 3 次, 越打越死。"""
+    calls: list[int] = []
+
+    def reset(*_a, **_k):
+        calls.append(1)
+        raise ConnectionResetError("reset")
+
+    monkeypatch.setattr(um, "_http_json", reset)
+    monkeypatch.setattr(um.time, "sleep", lambda _s: None)
+    um._em_state.update(streak=0, until=0.0, cool=um._EM_COOLDOWN)
+
+    for _ in range(um._EM_FAIL_STREAK):
+        with pytest.raises(ConnectionResetError):
+            um._em_json("https://push2.example/api/qt/x", {})
+    assert len(calls) == um._EM_FAIL_STREAK * 3  # 每次 3 次尝试
+
+    with pytest.raises(um.UsMarketError):
+        um._em_json("https://push2.example/api/qt/x", {})
+    assert len(calls) == um._EM_FAIL_STREAK * 3  # 冷却期内没有再打上游
+
+
+def test_scan_ttl_relaxes_when_market_closed(monkeypatch):
+    """休市放宽缓存: 全市场 56 页按 60s 反复扫是这次被限流的直接原因。"""
+    monkeypatch.setattr(um, "market_state", lambda *a, **k: {"state": "closed"})
+    assert um._scan_ttl(120.0, 300.0) == 300.0
+    monkeypatch.setattr(um, "market_state", lambda *a, **k: {"state": "open"})
+    assert um._scan_ttl(120.0, 300.0) == 120.0
+
+
+# ===== 腾讯主源 / 东财降级 (2026-11-30 东财 push2 整段 RST 后新增) =====
+# 东财挂掉不是代码问题, 但页面不能跟着黑屏 —— 全市场扫描改走腾讯批量报价,
+# 东财那套分页逻辑保留为兜底。下面覆盖: 字段映射、名单过滤、降级切换。
+
+def _tx_fields(**kw) -> list[str]:
+    """构造一条腾讯报价字段数组 (长度 64, 下标与模块常量对齐)。"""
+    f = [""] * 64
+    f[0] = "200"
+    f[1] = kw.get("name", "Test Inc.")
+    f[2] = kw.get("full", "TEST.OQ")
+    f[3] = str(kw.get("price", 10.0))
+    f[4] = str(kw.get("prev", 9.0))
+    f[5] = str(kw.get("open", 9.5))
+    f[6] = str(kw.get("volume", 1_000_000))
+    f[30] = "2026-11-27 15:59:59"
+    f[31] = str(kw.get("change", 1.0))
+    f[32] = str(kw.get("pct", 11.11))
+    f[33] = str(kw.get("high", 10.2))
+    f[34] = str(kw.get("low", 9.4))
+    f[37] = str(kw.get("amount", 10_000_000))
+    f[38] = str(kw.get("turnover", 0.75))
+    f[39] = "30.0"
+    f[62] = str(kw.get("total_sh", 2_000_000_000))
+    f[63] = str(kw.get("float_sh", 1_500_000_000))
+    return f
+
+
+def test_tx_row_maps_to_eastmoney_fields():
+    """腾讯字段 → 东财 f 字段, 让下游三个统计函数零改动复用。"""
+    row = um._tx_em_row(_tx_fields(), None)
+    assert row is not None
+    assert row["f12"] == "TEST"
+    assert row["f13"] == 105                   # .OQ → NASDAQ
+    assert row["f2"] == pytest.approx(10.0)
+    assert row["f3"] == pytest.approx(11.11)
+    assert row["f6"] == pytest.approx(1e7)     # 成交额
+    assert row["f8"] == pytest.approx(0.75)    # 换手率
+    # 市值必须是「现价 × 股本」: 腾讯不给市值, 只给股本
+    assert row["f20"] == pytest.approx(10.0 * 2e9)
+    assert row["f21"] == pytest.approx(10.0 * 1.5e9)
+
+
+def test_tx_row_marks_market_by_suffix():
+    assert um._tx_em_row(_tx_fields(full="IBM.N"), None)["f13"] == 106
+    assert um._tx_em_row(_tx_fields(full="SPY.AM"), None)["f13"] == 107
+    # 未知后缀不该让整行丢掉, 只是市场标注为空
+    assert um._tx_em_row(_tx_fields(full="X.ZZ"), None)["f13"] is None
+
+
+def test_tx_row_merges_daily_perf():
+    """日K派生的量比/60日/YTD 要挂到对应行上; 没有就留 None 而不是 0。"""
+    perf = {"TEST": {"vol_ratio": 1.8, "chg60": 12.5, "chg_ytd": -4.0}}
+    row = um._tx_em_row(_tx_fields(), perf)
+    assert row["f10"] == pytest.approx(1.8)
+    assert row["f24"] == pytest.approx(12.5)
+    assert row["f25"] == pytest.approx(-4.0)
+    bare = um._tx_em_row(_tx_fields(), None)
+    assert bare["f10"] is None and bare["f24"] is None
+
+
+def test_tx_row_rejects_zero_price():
+    assert um._tx_em_row(_tx_fields(price=0.0), None) is None
+
+
+def test_universe_drops_etf_and_spac_warrants(monkeypatch):
+    """名单过滤: sector 空的是 ETF/优先股, .WS 是 SPAC 权证, 都会把家数灌水。"""
+    rows = [
+        {"symbol": "AAPL", "sector": "Technology"},
+        {"symbol": "BRK.B", "sector": "Finance"},      # 分股不能误杀
+        {"symbol": "SPY", "sector": ""},               # ETF
+        {"symbol": "AAC.WS", "sector": "Finance"},     # SPAC 权证
+        {"symbol": "ABCDW", "sector": "Finance"},      # 长代码 W 结尾
+    ]
+    monkeypatch.setattr(um, "_http_json_headers", lambda *a, **k: {"data": {"rows": rows}})
+    um._universe_state.update(ts=0.0, value=None)
+    monkeypatch.setattr(um, "_UNIVERSE_MIN", 1, raising=False)
+    codes = um._us_universe()
+    assert codes == ["AAPL", "BRK.B"]
+
+
+def test_all_market_rows_falls_back_to_eastmoney(monkeypatch):
+    """腾讯整体不可用时必须回落东财, 不能让 overview 直接 503。"""
+    def boom():
+        raise ConnectionResetError("tencent down")
+    monkeypatch.setattr(um, "_tx_all_rows", boom)
+    monkeypatch.setattr(um, "_em_all_rows", lambda: [{"f12": "EM", "f2": 1.0, "f3": 2.0}])
+    um._cache.clear()
+    rows = um._all_market_rows()
+    assert rows == [{"f12": "EM", "f2": 1.0, "f3": 2.0}]
+    assert um._cache_peek("all_rows_src") == "eastmoney"
+
+
+def test_all_market_rows_prefers_tencent(monkeypatch):
+    monkeypatch.setattr(um, "_tx_all_rows", lambda: [{"f12": "TX", "f3": 1.0}])
+    monkeypatch.setattr(um, "_em_all_rows", lambda: (_ for _ in ()).throw(AssertionError("不该走东财")))
+    um._cache.clear()
+    rows = um._all_market_rows()
+    assert rows == [{"f12": "TX", "f3": 1.0}]
+    assert um._cache_peek("all_rows_src") == "tencent"
+
+
+def test_perf_one_computes_chg60_and_vol_ratio(monkeypatch):
+    """60日涨幅取第 -61 根, 5日均量取不含当日的前 5 根。"""
+    bars = []
+    for i in range(70):
+        bars.append([f"2026-01-{i%28+1:02d}", "1", str(100.0 + i), "1", "1", "1000"])
+    bars[-1][2] = "170.0"     # 现价 170, 60 天前 (index 9) = 109
+    monkeypatch.setattr(um, "_tx_daily_bars", lambda full, days: bars)
+    out = um._perf_one("usTEST.OQ", 0.5)
+    assert out["chg60"] == pytest.approx((170.0 / 109.0 - 1) * 100, abs=0.01)
+    # 量比 = 当日量 / (前5日均量 × 进度); 全 1000 → 1/0.5 = 2.0
+    assert out["vol_ratio"] == pytest.approx(2.0)
+
+
+def test_perf_one_returns_none_when_bars_too_short(monkeypatch):
+    monkeypatch.setattr(um, "_tx_daily_bars", lambda full, days: [["2026-01-01", "1", "1", "1", "1", "1"]])
+    assert um._perf_one("usTEST.OQ", 1.0) is None
+
+
+def test_perf_snapshot_is_non_blocking(monkeypatch):
+    """日K派生要 20s 以上, 首次请求必须立刻返回 None 而不是卡住首屏。"""
+    um._perf_state.update(pending=True, ts=0.0, value=None)
+    called: list[int] = []
+    monkeypatch.setattr(um, "_refresh_perf_async", lambda rows: called.append(1))
+    assert um._perf_snapshot([{"f12": "A"}]) is None
+    assert not called          # pending 中不重复触发

@@ -22,6 +22,24 @@ const TABS: { id: RankTab; label: string }[] = [
 
 const RANGES = [90, 180, 365] as const
 
+/** 后端 errors 的键是英文字段名, 这里翻成卡片名 —— 报错要指得着具体是哪个区块。 */
+const BLOCK_LABELS: Record<string, string> = {
+  indices: '四大指数',
+  gainers: '涨幅榜',
+  losers: '跌幅榜',
+  turnover: '成交额榜',
+  volume: '成交量榜',
+  sentiment: '市场情绪',
+  volume_stats: '成交量对比',
+  activity: '换手/量比',
+  dispatch: '加权等权背离',
+  volatility: '波动率',
+  fear_greed: '恐慌贪婪',
+  index_ma: '指数均线',
+  constituent: '成分广度',
+  position: '52周位置',
+}
+
 /** 美元成交额: 东财美股 amount 单位就是美元, 不要按人民币口径缩写。 */
 function fmtUsd(v: number | null | undefined) {
   if (v == null || !Number.isFinite(v)) return '—'
@@ -63,6 +81,12 @@ function toOHLC(bars: UsBar[]): OHLC[] {
  *   抗跌     — 下跌占比 (逆向维度)                      [10, 90]%
  *   动量     — 大中盘涨跌榜中点 (剔微盘)                [-8, +8]%    (对应「主线」)
  * 六维等权, 总分取均值 —— 与 A 股默认等权口径一致, 但绝对分不可跨市场比较。
+ *
+ * 已知口径问题 (2026-12-01 记录, 曾试合并、当日已回退): 「广度」与「抗跌」是同一分布的
+ * 两个切面 (down ≈ 100 − up − flat), 各占 1/6 等于给「家数结构」33% 权重, 分化极端日
+ * 会被扣两次分。曾合并为「0.7×上涨 + 0.3×下跌逆向」一维, 实测当天两维都贴 50、总分
+ * 仅动 0.5 分, 视觉收益小于理解成本, 故保留六维现状; 若后续要再动, 优先换「抗跌」的
+ * 定义 (涨跌比/A-D 线斜率) 而不是合并。
  *
  * 「动量」用的不是 rankings 里的原始榜单: 涨跌幅榜头部被微盘妖股占满 (实测前 20 只
  * 市值中位数 0.03B、前 10 均值 +64%), 后端会先按市值 ≥20 亿美元、成交额 ≥2000 万
@@ -214,26 +238,28 @@ function SentimentCard({ sentiment }: { sentiment: ReturnType<typeof computeSent
       </div>
       <div className="mt-0.5 flex flex-1 items-center justify-center">
         {/* 复用 A 股雷达组件: 只吃 radar/score/detail, 换成美股六维即可。
-            六边形跟着卡宽走即可, 不放大 —— 雷达的六边形只占 viewBox 的 65%
+            六边形跟着卡宽走即可, 不放大 —— 雷达的图形只占 viewBox 的 65%
             (maxR 78 / 240), 放大容器只是让四周空白变多, 不会让图形变清晰。
-            六维分值单独用 2×3 小格列在下面, 比塞进条形列表更省高度。
+            六维分值单独用 3 列 × 2 行小格列在下面, 比塞进条形列表更省高度。
             w-full 包裹是必需的: 组件根节点宽度是 auto, 直接当 flex item 会让 svg 的
-            w-full 失去参照而塌缩。 */}
+            w-full 失去参照而塌缩。
+            高度 150 是本行四卡里最矮的那张(涨跌统计/换手/成交量自然高约 190),
+            再矮行高就被其余三卡反超, 白让出空间; 顶点文字由组件按高度自动放大, 不会看不清。 */}
         <div className="w-full">
           <EmotionRadar
             radar={sentiment.radar}
             score={sentiment.score}
             detail={sentiment.dimensions}
-            height={220}
+            height={150}
           />
         </div>
       </div>
-      <div className="mt-1 grid grid-cols-3 gap-1">
+      <div className="mt-0.5 grid grid-cols-3 gap-1">
         {sentiment.dimensions.map(d => (
           <div
             key={d.key}
             className="flex items-baseline justify-between rounded bg-elevated/40 px-1.5 py-0.5 text-[9px]"
-            title={`${d.label} ${d.value}`}
+            title={`${d.label} ${d.terms.map(t => `${t.value_text} → ${t.score}`).join(' · ')}`}
           >
             <span className="truncate text-muted">{d.label}</span>
             <span className="ml-1 shrink-0 font-mono font-semibold" style={{ color: scoreColor(d.value) }}>{d.value}</span>
@@ -269,19 +295,19 @@ function BreadthCard({ breadth, activity }: {
         <span className="font-mono text-[10px] text-muted">样本 {breadth.total} 只</span>
       </div>
       {/* 与行内另外两卡等高后会有余量: 主体 flex-1 + justify-between, 间隙摊到各块之间 */}
-      <div className="mt-1.5 flex flex-1 flex-col justify-between">
+      <div className="mt-1 flex flex-1 flex-col justify-between">
       {/* 与 A 股看板同向: 左跌(绿) 右涨(红) */}
-      <div className="flex h-2.5 overflow-hidden rounded-full bg-elevated">
+      <div className="flex h-2 overflow-hidden rounded-full bg-elevated">
         <div className="bg-bear/85" style={{ width: `${downW}%` }} />
         <div className="bg-muted/45" style={{ width: `${flatW}%` }} />
         <div className="bg-bull/85" style={{ width: `${upW}%` }} />
       </div>
-      <div className="grid grid-cols-3 gap-1.5 text-[11px]">
-        <div className="rounded bg-bear/8 px-2 py-1 text-bear">跌 <span className="font-mono font-semibold">{breadth.down}</span></div>
-        <div className="rounded bg-elevated/70 px-2 py-1 text-muted">平 <span className="font-mono">{breadth.flat}</span></div>
-        <div className="rounded bg-bull/8 px-2 py-1 text-bull">涨 <span className="font-mono font-semibold">{breadth.up}</span></div>
+      <div className="grid grid-cols-3 gap-1 text-[11px]">
+        <div className="rounded bg-bear/8 px-1.5 py-0.5 text-bear">跌 <span className="font-mono font-semibold">{breadth.down}</span></div>
+        <div className="rounded bg-elevated/70 px-1.5 py-0.5 text-muted">平 <span className="font-mono">{breadth.flat}</span></div>
+        <div className="rounded bg-bull/8 px-1.5 py-0.5 text-bull">涨 <span className="font-mono font-semibold">{breadth.up}</span></div>
       </div>
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px]">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-[11px]">
         <span className="text-secondary">
           上涨占比 <span className="font-mono font-semibold text-primary">{breadth.up_pct?.toFixed(2)}%</span>
         </span>
@@ -291,20 +317,20 @@ function BreadthCard({ breadth, activity }: {
       </div>
       {/* 家数只说明「多少只涨」, 不知道涨多少。补一层幅度: 中位涨跌幅看典型个股,
           ±5% 家数看异动厚度 —— 三个数一起才能区分「普涨」与「多数微涨、少数暴涨」。 */}
-      <div className="grid grid-cols-3 gap-1.5 text-center">
+      <div className="grid grid-cols-3 gap-1 text-center">
         {[
           { k: '中位涨跌幅', v: today?.median == null ? '—' : `${today.median > 0 ? '+' : ''}${today.median.toFixed(2)}%`, cls: pctClass(today?.median ?? null) },
           { k: `涨 ≥${today?.threshold ?? 5}%`, v: today ? `${today.up5_count} 只` : '—', cls: 'text-bull' },
           { k: `跌 ≤−${today?.threshold ?? 5}%`, v: today ? `${today.down5_count} 只` : '—', cls: 'text-bear' },
         ].map(x => (
-          <div key={x.k} className="rounded bg-elevated/40 px-1 py-1">
+          <div key={x.k} className="rounded bg-elevated/40 px-1 py-0.5">
             <div className="text-[9px] text-muted">{x.k}</div>
             <div className={`font-mono text-[11px] font-semibold ${x.cls}`}>{x.v}</div>
           </div>
         ))}
       </div>
       </div>
-      <p className="mt-auto pt-1.5 text-[10px] leading-snug text-muted">
+      <p className="mt-auto pt-1 text-[9.5px] leading-tight text-muted">
         东财全部普通股（不含权证/ETF），后台每 90s 重算
       </p>
     </section>
@@ -351,16 +377,16 @@ function VolumeCard({ stats, compact = false }: {
           <span>已过时段 {stats.session_pct.toFixed(0)}%</span>
         </span>
       </div>
-      <div className={compact ? 'mt-1.5 flex flex-1 flex-col justify-between' : 'mt-1.5 grid gap-2 sm:grid-cols-3'}>
+      <div className={compact ? 'mt-1 flex flex-1 flex-col justify-between' : 'mt-1.5 grid gap-2 sm:grid-cols-3'}>
         {stats.items.map(it => {
           const r = it.pace_ratio ?? it.ratio
           return (
-            <div key={it.code} className={`rounded bg-elevated/40 px-2 ${compact ? 'py-2.5' : 'py-1.5'}`}>
+            <div key={it.code} className="rounded bg-elevated/40 px-2 py-1.5">
               <div className="flex items-baseline justify-between gap-2 text-[11px]">
                 <span className="truncate text-secondary">{it.name}</span>
-                <span className={`shrink-0 font-mono font-semibold text-primary ${compact ? 'text-[13px]' : ''}`}>{r.toFixed(2)}×</span>
+                <span className={`shrink-0 font-mono font-semibold text-primary ${compact ? 'text-[12px]' : ''}`}>{r.toFixed(2)}×</span>
               </div>
-              <div className={`mt-1 overflow-hidden rounded-full bg-base ${compact ? 'h-2' : 'h-1'}`}>
+              <div className={`mt-1 overflow-hidden rounded-full bg-base ${compact ? 'h-1.5' : 'h-1'}`}>
                 <div
                   className="h-full rounded-full"
                   style={{ width: `${barW(r)}%`, backgroundColor: scoreColor(Math.min(100, r * 60)) }}
@@ -374,7 +400,7 @@ function VolumeCard({ stats, compact = false }: {
           )
         })}
       </div>
-      <p className="mt-auto pt-1.5 text-[10px] leading-snug text-muted">
+      <p className="mt-auto pt-1 text-[9.5px] leading-tight text-muted">
         指数成分股成交股数合计（非成交额），分子分母同源腾讯日K；节奏=累计÷均量÷已过时段{stats.half_day ? '（半日市已折算）' : ''}
       </p>
     </section>
@@ -414,14 +440,14 @@ function VolatilityCard({ vol }: { vol: UsOverview['volatility'] }) {
       </div>
 
       <div className="mt-1 flex items-baseline gap-2">
-        <span className="font-mono text-3xl font-bold leading-none text-primary">{v.last.toFixed(2)}</span>
+        <span className="font-mono text-2xl font-bold leading-none text-primary">{v.last.toFixed(2)}</span>
         <span className={`font-mono text-xs font-semibold ${pctClass(v.change_pct)}`}>
           {fmtIndexPct(v.change_pct)}
         </span>
       </div>
 
       {v.pct_1y != null && (
-        <div className="mt-2">
+        <div className="mt-1.5">
           <div className="flex justify-between text-[10px] text-muted">
             <span>
               一年分位 <span className={`font-mono font-semibold ${bandTone}`}>{v.pct_1y.toFixed(1)}%</span>
@@ -439,29 +465,29 @@ function VolatilityCard({ vol }: { vol: UsOverview['volatility'] }) {
         </div>
       )}
 
-      <div className="mt-1.5 grid grid-cols-3 gap-1.5 text-center">
+      <div className="mt-1 grid grid-cols-3 gap-1 text-center">
         {[
           { k: 'VIX9D', val: t.vix9d },
           { k: 'VIX', val: t.vix },
           { k: 'VIX3M', val: t.vix3m },
         ].map(x => (
-          <div key={x.k} className="rounded bg-elevated/40 px-1.5 py-1">
+          <div key={x.k} className="rounded bg-elevated/40 px-1.5 py-0.5">
             <div className="text-[10px] text-muted">{x.k}</div>
-            <div className="font-mono text-[12px] font-semibold text-primary">
+            <div className="font-mono text-[11px] font-semibold text-primary">
               {x.val == null ? '—' : x.val.toFixed(2)}
             </div>
           </div>
         ))}
       </div>
 
-      <div className="mt-1.5 flex items-center justify-between text-[11px]">
+      <div className="mt-1 flex items-center justify-between text-[11px]">
         <span className="text-muted">
           期限结构 <span className="font-mono text-secondary">{t.ratio == null ? '—' : t.ratio.toFixed(3)}</span>
         </span>
         <span className={`font-semibold ${termTone}`}>{t.label}</span>
       </div>
 
-      <div className="mt-1.5 flex justify-between text-[10px] text-muted">
+      <div className="mt-1 flex justify-between text-[10px] text-muted">
         <span>
           20日均 <span className="font-mono text-secondary">{v.ma20 == null ? '—' : v.ma20.toFixed(2)}</span>
         </span>
@@ -470,7 +496,7 @@ function VolatilityCard({ vol }: { vol: UsOverview['volatility'] }) {
         </span>
       </div>
 
-      <p className="mt-auto pt-1.5 text-[10px] leading-snug text-muted">
+      <p className="mt-auto pt-1 text-[9.5px] leading-tight text-muted">
         期限=VIX÷VIX3M：≥1.05 倒挂（短端恐慌）、&lt;0.98 正价差（常态）；前收取自
         {vol.prev_source === 'cboe_history' ? 'CBOE 历史日线' : vol.prev_source === 'sina_fallback' ? '新浪兜底' : '—'}
       </p>
@@ -520,7 +546,7 @@ function FearGreedCard({ fg }: { fg: UsOverview['fear_greed'] }) {
       {/* 等高后恐慌卡比 VIX/背离矮一截, 主体 flex-1 + justify-between 把余量摊到各块之间 */}
       <div className="mt-1 flex flex-1 flex-col justify-between">
       <div className="flex items-baseline gap-2">
-        <span className="font-mono text-3xl font-bold leading-none" style={{ color: tone }}>
+        <span className="font-mono text-2xl font-bold leading-none" style={{ color: tone }}>
           {fg.score.toFixed(1)}
         </span>
         <span
@@ -532,7 +558,7 @@ function FearGreedCard({ fg }: { fg: UsOverview['fear_greed'] }) {
       </div>
 
       {/* 0~100 五段刻度 + 当前值指针 */}
-      <div className="relative mt-2">
+      <div className="relative mt-1.5">
         <div className="flex h-2 overflow-hidden rounded-full">
           {bands.map(b => (
             <div key={b.label} className={b.cls} style={{ width: `${b.w}%` }} title={b.label} />
@@ -548,16 +574,16 @@ function FearGreedCard({ fg }: { fg: UsOverview['fear_greed'] }) {
         <span>100 贪婪</span>
       </div>
 
-      <div className="mt-1.5 grid grid-cols-4 gap-1 text-center">
+      <div className="mt-1 grid grid-cols-4 gap-1 text-center">
         {hist.map(x => (
-          <div key={x.k} className="rounded bg-elevated/40 px-1 py-1">
+          <div key={x.k} className="rounded bg-elevated/40 px-1 py-0.5">
             <div className="text-[9px] text-muted">{x.k}</div>
             <div className="font-mono text-[11px] font-semibold text-secondary">{x.v == null ? '—' : x.v.toFixed(1)}</div>
           </div>
         ))}
       </div>
 
-      <div className="mt-1.5 grid grid-cols-4 gap-1">
+      <div className="mt-1 grid grid-cols-4 gap-1">
         {fg.indicators.map(it => (
           <div
             key={it.key}
@@ -576,7 +602,7 @@ function FearGreedCard({ fg }: { fg: UsOverview['fear_greed'] }) {
       </div>
       </div>
 
-      <p className="mt-auto pt-1.5 text-[10px] leading-snug text-muted">
+      <p className="mt-auto pt-1 text-[9.5px] leading-tight text-muted">
         CNN 官方口径：动能/强度/宽度/看跌看涨/波动率/垃圾债/避险 七项等权，按日更新
       </p>
     </section>
@@ -619,15 +645,15 @@ function DispatchCard({ d, wide = false }: {
         <span className={`shrink-0 text-[10px] font-semibold ${divTone}`}>{divLabel}</span>
       </div>
 
-      <div className="mt-1.5 grid grid-cols-3 gap-1.5 text-center">
+      <div className="mt-1 grid grid-cols-3 gap-1 text-center">
         {[
           { k: '市值加权', v: d.weighted_pct, hint: '指数体感' },
           { k: '等权', v: d.equal_pct, hint: `≥$${(d.equal_min_cap / 1e9).toFixed(0)}B · ${d.equal_n}只` },
           { k: '中位', v: d.median_pct, hint: '抗极端值' },
         ].map(x => (
-          <div key={x.k} className="rounded bg-elevated/40 px-1.5 py-1">
+          <div key={x.k} className="rounded bg-elevated/40 px-1.5 py-0.5">
             <div className="text-[10px] text-muted">{x.k}</div>
-            <div className={`font-mono text-[13px] font-bold ${pctClass(x.v)}`}>{fmtIndexPct(x.v)}</div>
+            <div className={`font-mono text-[12px] font-bold ${pctClass(x.v)}`}>{fmtIndexPct(x.v)}</div>
             <div className="text-[9px] text-muted/80">{x.hint}</div>
           </div>
         ))}
@@ -653,16 +679,17 @@ function DispatchCard({ d, wide = false }: {
         ))}
       </div>
 
-      <div className={wide ? 'mt-1.5 grid grid-cols-2 gap-2' : 'mt-1.5 space-y-1'}>
+      <div className={wide ? 'mt-1 grid grid-cols-2 gap-x-3 gap-y-1' : 'mt-1 space-y-0.5'}>
         {[
           { title: '正贡献 Top5', rows: d.top },
           { title: '负贡献 Top5', rows: d.bottom },
-        ].map(group => (
-          <div key={group.title}>
+        ].map((group, gi) => (
+          /* 双列时两列的右对齐数字会贴着下一列的代码, 加一条竖线把两组分开 */
+          <div key={group.title} className={wide && gi === 1 ? 'border-l border-border/50 pl-3' : ''}>
             <div className="mb-0.5 text-[10px] text-muted">{group.title}</div>
             <div>
               {group.rows.map(r => (
-                <div key={r.symbol} className="flex items-baseline justify-between gap-1 text-[10px]">
+                <div key={r.symbol} className="flex items-baseline justify-between gap-1 text-[10px] leading-tight">
                   <span className="truncate font-mono text-secondary">{r.symbol}</span>
                   <span className="flex shrink-0 items-baseline gap-1">
                     <span className={`font-mono ${pctClass(r.pct)}`}>{fmtIndexPct(r.pct)}</span>
@@ -678,7 +705,7 @@ function DispatchCard({ d, wide = false }: {
         ))}
       </div>
 
-      <p className="mt-auto pt-1.5 text-[10px] leading-snug text-muted">
+      <p className="mt-auto pt-1 text-[9.5px] leading-tight text-muted">
         背离=加权−等权；贡献为百分点估算（全市场市值权重，非官方成分权重）。
         {share != null && `前10合计 ${d.top10_contrib?.toFixed(2)} 点、占加权涨幅 ${share.toFixed(0)}%`}
       </p>
@@ -722,7 +749,7 @@ function PositionCard({ p, narrow = false }: {
         <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-elevated">
           <div className="h-full rounded-full bg-secondary/60" style={{ width: `${pct}%` }} />
         </div>
-        <p className="mt-auto pt-1.5 text-[10px] leading-snug text-muted">
+        <p className="mt-auto pt-1 text-[9.5px] leading-tight text-muted">
           首次约 15 秒（300 次腾讯日K请求，10 并发），算完缓存 1 小时；页面会自动刷新。
         </p>
         {p.error && (
@@ -756,10 +783,10 @@ function PositionCard({ p, narrow = false }: {
 
       {/* 6 列(700px)宽卡: 单栏排下来三格每格被拉到 230px、只有一个小数字。
           改左右两栏 —— 左边看「分布 + 极值」, 右边看「均线站位」, 宽度这才用得上。 */}
-      <div className={`mt-1.5 flex flex-1 gap-3 ${narrow ? 'flex-col' : ''}`}>
-        <div className="flex min-w-0 flex-1 flex-col justify-between">
+      <div className={`mt-1 flex flex-1 gap-2 ${narrow ? 'flex-col' : ''}`}>
+        <div className="flex min-w-0 flex-1 flex-col justify-between gap-1">
           {/* 低位(绿) → 高位(红): 分位越高越接近一年高点 */}
-          <div className="flex h-2.5 overflow-hidden rounded-full bg-elevated">
+          <div className="flex h-2 overflow-hidden rounded-full bg-elevated">
             {buckets.map((b, i) => (
               <div
                 key={`${b.lo}-${b.hi}`}
@@ -772,13 +799,13 @@ function PositionCard({ p, narrow = false }: {
           <div className="flex justify-between font-mono text-[9px] text-muted">
             <span>0~20%</span><span>20~40</span><span>40~60</span><span>60~80</span><span>80~100%</span>
           </div>
-          <div className="grid grid-cols-3 gap-1.5 text-center">
+          <div className="grid grid-cols-3 gap-1 text-center">
             {[
               { k: '距高点中位', v: fmtIndexPct(p.dd_median), cls: pctClass(p.dd_median) },
               { k: '深跌 ≤−20%', v: p.deep_dd_pct == null ? '—' : `${p.deep_dd_pct.toFixed(1)}%`, cls: 'text-bear' },
               { k: '接近新高', v: p.near_high_pct == null ? '—' : `${p.near_high_pct.toFixed(1)}%`, cls: 'text-bull' },
             ].map(x => (
-              <div key={x.k} className="rounded bg-elevated/40 px-1.5 py-1">
+              <div key={x.k} className="rounded bg-elevated/40 px-1.5 py-0.5">
                 <div className="text-[9px] text-muted">{x.k}</div>
                 <div className={`font-mono text-[12px] font-semibold ${x.cls}`}>{x.v}</div>
               </div>
@@ -802,7 +829,7 @@ function PositionCard({ p, narrow = false }: {
         </div>
       </div>
 
-      <p className="mt-auto pt-1.5 text-[10px] leading-snug text-muted">
+      <p className="mt-auto pt-1 text-[9.5px] leading-tight text-muted">
         分位=(现价−52周低)/(52周高−52周低)；样本=市值前 {p.universe} 只，非全市场；日K 截至 {p.date ?? '—'}
       </p>
     </section>
@@ -828,6 +855,16 @@ function TrendCard({ activity, narrow = false }: {
     )
   }
   const t = activity.trend
+  // 60日涨跌幅 / 5日均量 都来自逐只日K, 全市场回填要 20~30 秒。这期间 n=0,
+  // 直接画空条会让人以为「全市场都在 0 附近」, 必须显式说在算。
+  if (!t.n) {
+    return (
+      <section className="flex flex-col items-center justify-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1.5 h-full text-[11px] text-muted">
+        <span>趋势强度待算</span>
+        <span className="text-[10px] text-muted/80">日K 回填中，约 30 秒后自动刷新</span>
+      </section>
+    )
+  }
   const tone = ['bg-bear/85', 'bg-bear/55', 'bg-bear/25', 'bg-bull/25', 'bg-bull/55', 'bg-bull/85']
   return (
     <section className="flex flex-col rounded-lg border border-border bg-surface px-2.5 py-1.5 h-full">
@@ -842,10 +879,10 @@ function TrendCard({ activity, narrow = false }: {
       </div>
       {/* 6 列(700px)宽卡: 单栏时 2×2 每格 340px 只有一组数字。改左右两栏 ——
           左边放分布直方条(越宽越好读), 右边 2×2 放汇总值。 */}
-      <div className={narrow ? 'mt-1.5 flex flex-1 flex-col gap-3' : 'mt-1.5 flex flex-1 items-center gap-3'}>
-        <div className="flex min-w-0 flex-1 flex-col justify-center gap-1.5">
+      <div className={narrow ? 'mt-1 flex flex-1 flex-col gap-2' : 'mt-1.5 flex flex-1 items-center gap-3'}>
+        <div className="flex min-w-0 flex-1 flex-col justify-center gap-1">
           {/* 左侧绿=深跌, 右侧红=强涨, 与 A 股红涨绿跌一致 */}
-          <div className="flex h-3 overflow-hidden rounded-full bg-elevated">
+          <div className="flex h-2.5 overflow-hidden rounded-full bg-elevated">
             {t.buckets.map((b, i) => (
               <div key={`${b.lo}-${b.hi}`} className={tone[i]} style={{ width: `${b.pct ?? 0}%` }} title={`${b.count} 只 · ${b.pct?.toFixed(1)}%`} />
             ))}
@@ -854,26 +891,26 @@ function TrendCard({ activity, narrow = false }: {
             <span>&lt;−30%</span><span>−30~−15</span><span>−15~0</span><span>0~15</span><span>15~30</span><span>&gt;30%</span>
           </div>
         </div>
-        <div className={`grid shrink-0 grid-cols-2 gap-1.5 text-[11px] ${narrow ? 'w-full' : 'w-[300px]'}`}>
-          <div className="rounded bg-elevated/40 px-2 py-1.5">
+        <div className={`grid shrink-0 grid-cols-2 gap-1 text-[11px] ${narrow ? 'w-full' : 'w-[300px]'}`}>
+          <div className="rounded bg-elevated/40 px-2 py-1">
             <div className="text-[9px] text-muted">60日上涨</div>
-            <div className="font-mono text-[13px] font-semibold text-bull">{t.up60_pct?.toFixed(1)}%</div>
+            <div className="font-mono text-[12px] font-semibold text-bull">{t.up60_pct?.toFixed(1)}%</div>
           </div>
-          <div className="rounded bg-elevated/40 px-2 py-1.5">
+          <div className="rounded bg-elevated/40 px-2 py-1">
             <div className="text-[9px] text-muted">年初至今上涨</div>
-            <div className="font-mono text-[13px] font-semibold text-primary">{t.ytd_up_pct?.toFixed(1)}%</div>
+            <div className="font-mono text-[12px] font-semibold text-primary">{t.ytd_up_pct?.toFixed(1)}%</div>
           </div>
-          <div className="rounded bg-elevated/40 px-2 py-1.5">
+          <div className="rounded bg-elevated/40 px-2 py-1">
             <div className="text-[9px] text-muted">强涨 ≥20%</div>
-            <div className="font-mono text-[13px] font-semibold text-bull">{t.strong60_pct?.toFixed(1)}%</div>
+            <div className="font-mono text-[12px] font-semibold text-bull">{t.strong60_pct?.toFixed(1)}%</div>
           </div>
-          <div className="rounded bg-elevated/40 px-2 py-1.5">
+          <div className="rounded bg-elevated/40 px-2 py-1">
             <div className="text-[9px] text-muted">深跌 ≤−20%</div>
-            <div className="font-mono text-[13px] font-semibold text-bear">{t.deep60_pct?.toFixed(1)}%</div>
+            <div className="font-mono text-[12px] font-semibold text-bear">{t.deep60_pct?.toFixed(1)}%</div>
           </div>
         </div>
       </div>
-      <p className="mt-auto pt-1.5 text-[10px] leading-snug text-muted">
+      <p className="mt-auto pt-1 text-[9.5px] leading-tight text-muted">
         60日涨幅=现价/60交易日前收盘−1；A 股的「站上 MA60」「新高新低」需逐只算均线，免费源无此字段
       </p>
     </section>
@@ -933,13 +970,13 @@ function MaCard({ rows, cons }: {
         </span>
       </div>
 
-      <div className="mt-1.5 flex flex-1 flex-col justify-between gap-1.5">
+      <div className="mt-1 flex flex-1 flex-col justify-between gap-1">
         {rows.map(r => {
           const g = groups.find(x => x.symbol === r.symbol)
           return (
             /* flex-1 + 内部 justify-between: 行内其余两卡更高时, 这张卡被 stretch,
                余量摊到三行之间, 不会全部堆在最后一块下面 */
-            <div key={r.symbol} className="flex flex-1 flex-col justify-between rounded bg-elevated/40 px-2 py-1.5">
+            <div key={r.symbol} className="flex flex-1 flex-col justify-between rounded bg-elevated/40 px-2 py-1">
               <div className="flex items-baseline gap-1.5 text-[11px]">
                 <span className="font-mono font-semibold text-secondary">{r.symbol}</span>
                 <span className="text-[9px] text-muted">{r.name}</span>
@@ -951,7 +988,7 @@ function MaCard({ rows, cons }: {
               </div>
 
               {/* 自身: 现价 − 均线 的点数差, 括号内为幅度 */}
-              <div className="mt-1 flex items-baseline gap-2 text-[10px]">
+              <div className="mt-0.5 flex items-baseline gap-2 text-[10px]">
                 <span className="w-6 shrink-0 text-[9px] text-muted">自身</span>
                 {devCell(r, 20)}
                 <span className="text-muted/40">·</span>
@@ -959,7 +996,7 @@ function MaCard({ rows, cons }: {
               </div>
 
               {/* 成分: 多少只站上各自的 N 日均线 —— 条长 = 占比 */}
-              <div className="mt-1 flex items-center gap-2 text-[10px]">
+              <div className="mt-0.5 flex items-center gap-2 text-[10px]">
                 <span className="w-6 shrink-0 text-[9px] text-muted">成分</span>
                 {([20, 50] as const).map(n => {
                   const up = n === 20 ? g?.ma20_up : g?.ma50_up
@@ -986,7 +1023,7 @@ function MaCard({ rows, cons }: {
         })}
       </div>
 
-      <p className="mt-auto pt-1.5 text-[10px] leading-snug text-muted">
+      <p className="mt-auto pt-1 text-[9.5px] leading-tight text-muted">
         自身=现价−均线（美元）与幅度%；成分=成分股收盘价高于自身 N 日均线的家数；SPY 取 SSGA 持仓、QQQ 取纳指100{cons?.source === 'cap_proxy' ? '（官方名单不可用，已退化为市值前 N 近似）' : ''}
       </p>
     </section>
@@ -1007,43 +1044,47 @@ function ActivityCard({ activity }: { activity: UsOverview['activity'] }) {
     <section className="flex flex-col rounded-lg border border-border bg-surface px-2.5 py-1.5 h-full">
       <div className="flex items-baseline justify-between">
         <span className="text-[11px] text-muted">换手 / 量比</span>
-        <span className="font-mono text-[10px] text-muted">样本 {activity.total.toLocaleString()} 只</span>
+        <span className="font-mono text-[10px] text-muted">
+          样本 {activity.total.toLocaleString()} 只{vr.n && vr.n < activity.total ? ` · 量比 ${vr.n}` : ''}
+        </span>
       </div>
-      <div className="mt-1.5 flex flex-1 flex-col justify-between">
-      <div className="grid grid-cols-2 gap-1.5">
-        <div className="rounded bg-elevated/40 px-2 py-1.5">
+      <div className="mt-1 flex flex-1 flex-col justify-between">
+      <div className="grid grid-cols-2 gap-1">
+        <div className="rounded bg-elevated/40 px-2 py-1">
           <div className="text-[10px] text-muted">中位换手率</div>
-          <div className="font-mono text-lg font-semibold text-primary">{tu.median == null ? '—' : `${tu.median.toFixed(2)}%`}</div>
+          <div className="font-mono text-[16px] font-semibold text-primary">{tu.median == null ? '—' : `${tu.median.toFixed(2)}%`}</div>
         </div>
-        <div className="rounded bg-elevated/40 px-2 py-1.5">
+        <div className="rounded bg-elevated/40 px-2 py-1">
           <div className="flex items-baseline gap-1 text-[10px] text-muted">
             中位量比
             {vr.adjusted && <span className="rounded bg-amber-500/15 px-1 text-[9px] text-amber-600">已折算</span>}
           </div>
-          <div className="font-mono text-lg font-semibold text-accent">{vr.median == null ? '—' : `${vr.median.toFixed(2)}×`}</div>
+          <div className={`font-mono text-[16px] font-semibold ${vr.median == null ? 'text-muted' : 'text-accent'}`}>
+            {vr.median == null ? '待算' : `${vr.median.toFixed(2)}×`}
+          </div>
         </div>
       </div>
       {/* 4 列宽的卡里一行放「标签 + 数值」会挤, 拆成上下两行 */}
-      <div className="grid grid-cols-2 gap-1.5 text-[11px]">
-        <div className="rounded bg-elevated/40 px-2 py-1">
+      <div className="grid grid-cols-2 gap-1 text-[11px]">
+        <div className="rounded bg-elevated/40 px-2 py-0.5">
           <div className="text-[10px] text-muted">高换手 ≥{tu.threshold}%</div>
           <div className="font-mono font-semibold text-accent">{tu.high_count} 只 · {tu.high_pct?.toFixed(1)}%</div>
         </div>
-        <div className="rounded bg-elevated/40 px-2 py-1">
+        <div className="rounded bg-elevated/40 px-2 py-0.5">
           <div className="text-[10px] text-muted">放量 ≥1.5×</div>
           <div className="font-mono font-semibold text-bull">{vr.high_pct?.toFixed(1)}%</div>
         </div>
-        <div className="rounded bg-elevated/40 px-2 py-1">
+        <div className="rounded bg-elevated/40 px-2 py-0.5">
           <div className="text-[10px] text-muted">缩量 ≤0.7×</div>
           <div className="font-mono font-semibold text-bear">{vr.low_pct?.toFixed(1)}%</div>
         </div>
-        <div className="rounded bg-elevated/40 px-2 py-1">
+        <div className="rounded bg-elevated/40 px-2 py-0.5">
           <div className="text-[10px] text-muted">有效样本</div>
           <div className="font-mono text-secondary">换手 {tu.n} / 量比 {vr.n}</div>
         </div>
       </div>
       </div>
-      <p className="mt-auto pt-1.5 text-[10px] leading-snug text-muted">
+      <p className="mt-auto pt-1 text-[9.5px] leading-tight text-muted">
         东财 f8 换手率 / f10 量比（今量÷前5日均量），全市场扫描
         {vr.adjusted ? '；半日市量比已还原为全天等效' : ''}
       </p>
@@ -1064,14 +1105,14 @@ function IndexCards({ tiles }: { tiles: UsIndexTile[] }) {
   return (
     <div className="grid grid-cols-2 gap-1.5 lg:grid-cols-4">
       {tiles.map(t => (
-        <div key={t.code} className="rounded-lg border border-border bg-surface px-2.5 py-1">
+        <div key={t.code} className="rounded-lg border border-border bg-surface px-2 py-1">
           <div className="flex items-center gap-1.5">
-            <span className="truncate text-xs font-medium text-primary">{t.name}</span>
+            <span className="truncate text-[11px] font-medium text-primary">{t.name}</span>
             <span className="font-mono text-[9px] text-muted">{t.code}</span>
             {t.proxy && <span className="rounded bg-elevated px-1 text-[9px] text-muted">ETF代理</span>}
           </div>
-          <div className="mt-1 flex items-baseline gap-2">
-            <span className="font-mono text-base font-semibold text-primary">{fmtPrice(t.price)}</span>
+          <div className="mt-0.5 flex items-baseline gap-2">
+            <span className="font-mono text-[15px] font-semibold text-primary">{fmtPrice(t.price)}</span>
             <span className={`font-mono text-xs ${pctClass(t.change_pct)}`}>{fmtIndexPct(t.change_pct)}</span>
           </div>
         </div>
@@ -1170,41 +1211,42 @@ export default function UsMarket() {
         }
       />
 
-      <div className="space-y-1.5 p-2">
+      <div className="space-y-1 p-1.5">
         <IndexCards tiles={data?.indices ?? []} />
 
-        {/* 四卡等宽: 情绪 / 波动率 / 恐慌贪婪 / 背离。恐慌贪婪紧挨 VIX —— 一个看
-            隐含波动率, 一个看 7 项合成情绪, 并排才好对照两者是否背离。 */}
-        <div className="grid gap-1.5 sm:grid-cols-2 xl:grid-cols-12">
+        {/* 当日实时数据优先: 涨跌统计 / 市场情绪 / 换手量比 / 成交量对比 —— 这四项
+            全部随盘中数据变化, 放最显眼的一行。情绪放中间是因为它由这三项合成,
+            左右两侧是它的输入、右侧是量能, 一眼能对照。 */}
+        <div className="grid gap-1 sm:grid-cols-2 xl:grid-cols-12">
+          <div className="h-full xl:col-span-3">
+            <BreadthCard breadth={breadth} activity={data?.activity} />
+          </div>
           <div className="h-full xl:col-span-3">
             <SentimentCard sentiment={sentiment} />
           </div>
           <div className="h-full xl:col-span-3">
-            <VolatilityCard vol={data?.volatility} />
-          </div>
-          <div className="h-full xl:col-span-3">
-            <FearGreedCard fg={data?.fear_greed} />
+            <ActivityCard activity={data?.activity} />
           </div>
           <div className="h-full xl:col-span-3">
             <VolumeCard stats={data?.volume_stats} compact />
           </div>
         </div>
 
-        {/* 当日即时数据优先: 涨跌/换手/量能是「今天发生了什么」, 提到第三行。
-            52 周位置与趋势强度是「处在什么位置」, 属于进去/背景, 放后一行。 */}
-        <div className="grid gap-1.5 sm:grid-cols-2 xl:grid-cols-12">
-          <div className="h-full xl:col-span-3">
-            <BreadthCard breadth={breadth} activity={data?.activity} />
-          </div>
-          <div className="h-full xl:col-span-3">
-            <ActivityCard activity={data?.activity} />
-          </div>
-          <div className="h-full xl:col-span-6">
+        {/* 市场内部结构: 背离 / 恐慌贪婪 / 波动率。三卡等宽 —— 都在回答「这波涨跌
+            是不是真的」, 与上一行的「涨了多少」形成因果顺序。 */}
+        <div className="grid gap-1 sm:grid-cols-2 xl:grid-cols-12">
+          <div className="h-full xl:col-span-4">
             <DispatchCard d={data?.dispatch} wide />
+          </div>
+          <div className="h-full xl:col-span-4">
+            <FearGreedCard fg={data?.fear_greed} />
+          </div>
+          <div className="h-full xl:col-span-4">
+            <VolatilityCard vol={data?.volatility} />
           </div>
         </div>
 
-        <div className="grid gap-1.5 sm:grid-cols-2 xl:grid-cols-12">
+        <div className="grid gap-1 sm:grid-cols-2 xl:grid-cols-12">
           <div className="h-full xl:col-span-4">
             <TrendCard activity={data?.activity} narrow />
           </div>
@@ -1216,13 +1258,32 @@ export default function UsMarket() {
           </div>
         </div>
 
+        {data?.degraded && !overview.error && (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-warning/40 bg-warning/5 px-3 py-1.5 text-[11px] leading-snug">
+            <span className="font-medium text-warning">部分区块取不到最新值</span>
+            <span className="text-secondary">
+              {Object.keys(data.errors).map(k => BLOCK_LABELS[k] ?? k).join('、')}
+            </span>
+            {!!data.stale?.length && (
+              <span className="text-muted">
+                · {data.stale.map(k => BLOCK_LABELS[k] ?? k).join('、')} 显示上次成功的快照
+              </span>
+            )}
+            <span className="text-muted">
+              （{data.scan_source === 'eastmoney'
+                ? '腾讯全市场不可用，涨跌/换手/榜单已降级到东财'
+                : '上游部分接口异常，其余区块与指数不受影响'}）
+            </span>
+          </div>
+        )}
+
         {overview.error && (
           <div className="rounded-lg border border-bear/40 bg-bear/5 px-3 py-2 text-xs text-bear">
             行情接口不可用：{(overview.error as Error).message}
           </div>
         )}
 
-        <div className="grid gap-1.5 xl:grid-cols-12">
+        <div className="grid gap-1 xl:grid-cols-12">
           <section className="overflow-hidden rounded-lg border border-border bg-surface xl:col-span-7">
             <div className="flex items-center justify-between border-b border-border px-3 py-2">
               <div className="flex gap-1">

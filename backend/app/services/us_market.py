@@ -19,13 +19,16 @@
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import logging
+import socket
 import threading
 import xml.etree.ElementTree as ET
 import zipfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -87,6 +90,9 @@ _TX_INDEX_CODES: dict[str, str] = {
     "DJIA": "usDJI",
 }
 
+# 实时报价用的腾讯代码: 比日K那套多一个 IWM (罗素2000 代理, 腾讯只给 ETF 报价)。
+_TX_INDEX_QUOTE: dict[str, str] = {**_TX_INDEX_CODES, "IWM": "usIWM"}
+
 _RANK_FIELDS = "f2,f3,f4,f5,f6,f8,f12,f13,f14,f15,f16,f17,f18,f20,f21,f124"
 
 _INDEX_SECIDS: dict[str, str] = {t["code"]: t["secid"] for t in _INDEX_TILES}
@@ -137,6 +143,13 @@ def _cache_put(key: str, value: Any) -> None:
         _cache[key] = (_now(), value)
 
 
+def _cache_peek(key: str) -> Any:
+    """读最后一份成功值, 忽略 TTL —— 上游不可用时用它顶上, 避免整块空白。"""
+    with _cache_lock:
+        hit = _cache.get(key)
+    return hit[1] if hit else None
+
+
 def _http_json(url: str, params: dict[str, Any], *, timeout: float = 12.0) -> dict:
     query = urllib.parse.urlencode(params)
     req = urllib.request.Request(f"{url}?{query}", headers=_HEADERS)
@@ -148,6 +161,89 @@ def _http_json(url: str, params: dict[str, Any], *, timeout: float = 12.0) -> di
     if not isinstance(payload, dict):
         raise UsMarketError(f"unexpected payload: {url}")
     return payload
+
+
+# ===== 东财 push2 可用性治理 =====
+# 实测 (2026-11-30): 整机被东财掐时, 所有 /api/qt/* 路径都回
+# `RemoteDisconnected: Remote end closed connection without response` —— TCP 建连成功、
+# 但服务端在 60~80ms 内直接 EOF, 与参数/路径无关 (同一时刻腾讯 qt.gtimg.cn 正常 200)。
+# 典型的按 IP 限流/风控: 我们每 60s 扫一遍全市场 56 页 × 8 并发 = 每小时约 3,400 次分页。
+#
+# 因此这里做三件事, 而不是把异常直接抛给上层:
+#   1) 单请求重试 (抖动型重置重试一次就过);
+#   2) 连续失败进冷却, 冷却期内直接短路 —— 否则每轮 overview 会同时打 13 个区块 × 3 次,
+#      在已经被限流时把响应时间从 0.1s 拖到几十秒, 还越打越死;
+#   3) 冷却期不是死等: 指数走腾讯兜底, 其余区块读上一次成功的旧值 (见 _cache_peek)。
+_EM_COOLDOWN = 45.0       # 首次短路时长 (秒)
+_EM_COOLDOWN_MAX = 600.0  # 反复撞墙时逐步拉长, 不然恢复期也一直被自己打
+_EM_FAIL_STREAK = 3       # 连续多少个区块失败才判定「整机被掐」
+_em_state = {"streak": 0, "until": 0.0, "cool": _EM_COOLDOWN}
+_em_lock = threading.Lock()
+
+
+def _em_available() -> bool:
+    with _em_lock:
+        return time.time() >= _em_state["until"]
+
+
+def _em_ok() -> None:
+    with _em_lock:
+        _em_state["streak"] = 0
+        _em_state["cool"] = _EM_COOLDOWN
+
+
+def _em_fail() -> None:
+    with _em_lock:
+        _em_state["streak"] += 1
+        # 冷却到点后只让「第一个失败」续期, 避免 13 个区块同时把 until 不断往后推
+        if _em_state["streak"] >= _EM_FAIL_STREAK and time.time() >= _em_state["until"]:
+            cool = _em_state["cool"]
+            _em_state["until"] = time.time() + cool
+            _em_state["cool"] = min(cool * 2, _EM_COOLDOWN_MAX)
+            logger.warning(
+                "us_market: 东财接口连续 %s 次连接重置, 短路 %.0fs",
+                _em_state["streak"], cool,
+            )
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """连接被对端切断/超时才算瞬时错误; 解析失败、4xx 之类重试没有意义。"""
+    if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, http.client.RemoteDisconnected,
+                        TimeoutError, socket.timeout)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        reason = getattr(exc, "reason", None)
+        return isinstance(reason, (ConnectionResetError, ConnectionAbortedError,
+                                   TimeoutError, socket.timeout))
+    return False
+
+
+def _em_json(url: str, params: dict[str, Any], *, timeout: float = 12.0, attempts: int = 3) -> dict:
+    """东财 JSON 请求: 带重试与熔断。冷却期内立刻失败, 由调用方降级。
+
+    失联态下 (streak 已超阈值) 只探一次: 冷却到点后的第一轮请求相当于健康探测,
+    失败就再关一轮, 不该让 13 个区块各自重试 3 次把首屏拖到 10 秒。
+    """
+    if not _em_available():
+        raise UsMarketError("东财接口冷却中 (连续连接重置), 本轮跳过")
+    with _em_lock:
+        probing = _em_state["streak"] >= _EM_FAIL_STREAK
+    if probing:
+        attempts = 1
+    last: BaseException | None = None
+    for i in range(attempts):
+        try:
+            payload = _http_json(url, params, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001 - 下面按类型决定是否重试
+            last = exc
+            if not _is_transient(exc) or i == attempts - 1:
+                break
+            time.sleep(0.15 * (2 ** i))
+            continue
+        _em_ok()
+        return payload
+    _em_fail()
+    raise last if last else UsMarketError(f"eastmoney failed: {url}")
 
 
 def _data_or_raise(payload: dict, what: str) -> Any:
@@ -194,10 +290,11 @@ def _secid(symbol: str) -> str:
     for market in _MARKETS:
         candidate = f"{market}.{code}"
         try:
-            payload = _http_json(
+            payload = _em_json(
                 f"{_PUSH2}/stock/get",
                 {"secid": candidate, "fltt": 2, "invt": 2, "fields": "f58,f43"},
                 timeout=8.0,
+                attempts=2,
             )
         except Exception:  # noqa: BLE001 - 探测失败继续试下一个市场
             continue
@@ -491,6 +588,16 @@ def market_state(now: datetime | None = None) -> dict:
     }
 
 
+def _scan_ttl(live: float, closed: float) -> float:
+    """休市时放宽缓存。
+
+    全市场扫描是 56 页 × 8 并发, 每 60s 一轮 = 每小时约 3,400 次分页请求。周末/夜里
+    数据根本不动, 继续按 60s 扫既拿不到新信息, 又最容易触发东财的按 IP 限流
+    (2026-11-30 整机被掐即发生在周末)。盘中仍按 live 的秒级口径。
+    """
+    return live if market_state()["state"] in ("open", "post") else closed
+
+
 def quotes(symbols: list[str]) -> list[dict]:
     codes = [c for c in (_norm_symbol(s) for s in symbols) if c]
     if not codes:
@@ -500,7 +607,7 @@ def quotes(symbols: list[str]) -> list[dict]:
     if cached is not None:
         return cached
     secids = ",".join(_secid(c) for c in codes)
-    payload = _http_json(
+    payload = _em_json(
         f"{_PUSH2}/ulist.np/get",
         {"secids": secids, "fltt": 2, "invt": 2, "fields": _RANK_FIELDS},
     )
@@ -510,12 +617,9 @@ def quotes(symbols: list[str]) -> list[dict]:
     return rows
 
 
-def indices() -> list[dict]:
-    cached = _cache_get("indices", _INDEX_TTL)
-    if cached is not None:
-        return cached
+def _indices_from_eastmoney() -> list[dict]:
     secids = ",".join(t["secid"] for t in _INDEX_TILES)
-    payload = _http_json(
+    payload = _em_json(
         f"{_PUSH2}/ulist.np/get",
         {"secids": secids, "fltt": 2, "invt": 2, "fields": _RANK_FIELDS},
     )
@@ -531,12 +635,72 @@ def indices() -> list[dict]:
         item["name"] = tile["name"]
         item["proxy"] = bool(tile.get("proxy"))
         out.append(item)
-    _cache_put("indices", out)
     return out
 
 
+def _indices_from_tencent() -> list[dict]:
+    """腾讯兜底: 一次请求拿四只, 字段口径与东财版对齐, 前端无需分支。
+
+    腾讯代码是 usINX (标普) / usNDX (纳指100) / usDJI (道指) / usIWM (罗素2000 代理),
+    与 _TX_INDEX_CODES 同一套映射; 只用实时报价, 不碰日K。
+    """
+    wanted = {tile["code"]: _TX_INDEX_QUOTE[tile["code"]] for tile in _INDEX_TILES}
+    text = _http_text(f"{_TX_QUOTE}{','.join(wanted.values())}", timeout=8.0, encoding="gbk")
+    rows: dict[str, dict] = {}
+    for line in text.splitlines():
+        if '="' not in line:
+            continue
+        key = line.split("=", 1)[0].strip().removeprefix("v_")
+        fields = line.split('="', 1)[1].rstrip('";').split("~")
+        if len(fields) < 33:
+            continue
+        rows[key] = _parse_tencent_quote(fields)
+    out: list[dict] = []
+    for tile in _INDEX_TILES:
+        row = rows.get(wanted[tile["code"]])
+        if not row:
+            continue
+        item = dict(row)
+        item["code"] = tile["code"]
+        item["name"] = tile["name"]
+        item["proxy"] = bool(tile.get("proxy"))
+        item["market"] = "AMEX/Arca" if tile.get("proxy") else "INDEX"
+        item["source"] = "tencent"
+        out.append(item)
+    if not out:
+        raise UsMarketError("腾讯指数报价为空")
+    return out
+
+
+def indices() -> list[dict]:
+    """四大指数: 东财 → 腾讯 → 上次成功值, 三级降级。
+
+    东财被限流时本机整条 /api/qt 不通, 只靠它会让首行四张指数卡与侧栏行情一起空白,
+    而这四只腾讯一直稳定提供, 因此把腾讯作为第二源而不是让页面直接报错。
+    """
+    cached = _cache_get("indices", _scan_ttl(_INDEX_TTL, 60.0))
+    if cached is not None:
+        return cached
+    last_exc: Exception | None = None
+    for source in (_indices_from_eastmoney, _indices_from_tencent):
+        try:
+            out = source()
+        except Exception as exc:  # noqa: BLE001 - 逐个源降级
+            last_exc = exc
+            logger.warning("us indices %s failed: %s", source.__name__, exc)
+            continue
+        if out:
+            _cache_put("indices", out)
+            return out
+    stale = _cache_peek("indices")
+    if stale:
+        logger.warning("us indices: 全部数据源失败, 返回上次成功值 (%s 只)", len(stale))
+        return stale
+    raise last_exc or UsMarketError("indices unavailable")
+
+
 def _rank_page(page: int, size: int, fid: str, order: int) -> tuple[int, list[dict]]:
-    payload = _http_json(
+    payload = _em_json(
         f"{_PUSH2}/clist/get",
         {
             "pn": page,
@@ -571,42 +735,35 @@ _SENTIMENT_TTL = 60.0
 
 
 def _pct_median_by_cap(order: int) -> tuple[float | None, int]:
-    """单侧 (涨/跌) 取样: 逐页抓榜单, 只留中大盘且有量的标的, 返回 (中位数, 样本数)。
+    """单侧 (涨/跌) 取样: 从全市场行里筛中大盘 + 有量, 取最极端的 N 只算中位数。
 
-    页内已按涨跌幅单调排序, 因此按页顺序累积即得「最极端的中大盘股」。多页并行取,
-    避免 8 次串行请求把 overview 拖到 1s 以上。
+    原来是「翻 4 页榜单再筛」, 因为东财全量要 56 次分页; 现在全量一次到手, 直接在
+    6,000 只里筛比只翻 400 条更准 —— 后者可能把排在第 500 位的强势中盘股漏掉。
     """
-
-    def fetch(page: int) -> list[dict]:
-        try:
-            return _rank_page(page, _PAGE_SIZE, "f3", order)[1]
-        except Exception as exc:  # noqa: BLE001 - 单页失败按空页处理, 不拖垮其余页
-            logger.warning("us sentiment page %s failed: %s", page, exc)
-            return []
-
-    with ThreadPoolExecutor(max_workers=_SENTIMENT_PAGES) as pool:
-        pages = list(pool.map(fetch, range(1, _SENTIMENT_PAGES + 1)))
+    try:
+        rows = _all_market_rows()
+    except Exception as exc:  # noqa: BLE001 - 取样失败按空样本处理
+        logger.warning("us sentiment sample failed: %s", exc)
+        return None, 0
 
     picked: list[float] = []
-    seen: set[str] = set()
-    for rows in pages:
-        for row in rows:
-            item = _quote_row(row)
-            symbol = item["symbol"]
-            pct = item["change_pct"]
-            if not symbol or symbol in seen or pct is None:
-                continue
-            if (item["market_cap"] or 0.0) < _SENTIMENT_MIN_CAP:
-                continue
-            if (item["amount"] or 0.0) < _SENTIMENT_MIN_AMOUNT:
-                continue
-            seen.add(symbol)
-            picked.append(pct)
-            if len(picked) >= _SENTIMENT_SIDE:
-                break
-        if len(picked) >= _SENTIMENT_SIDE:
-            break
-
+    for r in rows:
+        pct = _num(r.get("f3"))
+        if pct is None:
+            continue
+        # 涨榜只收涨、跌榜只收跌: 旧实现靠「降序榜单第一页」天然保证这点, 换成
+        # 全量排序后必须显式过滤, 否则全市场普跌时涨榜会拿一堆绿盘当中位数
+        if order == 1 and pct <= 0:
+            continue
+        if order == 0 and pct >= 0:
+            continue
+        if (_num(r.get("f20")) or 0.0) < _SENTIMENT_MIN_CAP:
+            continue
+        if (_num(r.get("f6")) or 0.0) < _SENTIMENT_MIN_AMOUNT:
+            continue
+        picked.append(pct)
+    picked.sort(reverse=(order == 1))
+    picked = picked[:_SENTIMENT_SIDE]
     if len(picked) < _SENTIMENT_MIN_SAMPLE:
         return None, len(picked)
     return float(median(picked)), len(picked)
@@ -624,6 +781,11 @@ def sentiment_sample() -> dict:
         return cached
     gain, n_gain = _pct_median_by_cap(1)
     lose, n_lose = _pct_median_by_cap(0)
+    if n_gain == 0 and n_lose == 0:
+        # 两侧都没取到样本 (通常是上游整条失败, 单页异常已被吞成空页)。此时若照常返回
+        # 全 None, 情绪雷达会把「动量」维画在正中, 看起来像「横盘」—— 那是编出来的读数,
+        # 宁可按区块失败降级 (前端显示该项缺失), 也不发布假的中性值。
+        raise UsMarketError("情绪取样两测均无样本 (榜单接口不可用)")
     mid = (gain + lose) / 2 if gain is not None and lose is not None else None
     out = {
         "gain_pct": None if gain is None else round(gain, 2),
@@ -746,7 +908,7 @@ def volume_stats() -> dict:
     盘中额外给出 `pace_ratio` (按时间进度还原的节奏倍数): 只看「累计 ÷ 全天均量」
     会永远是缩量, 必须和「时间已过多少」一起读。
     """
-    cached = _cache_get("volume_stats", _VOLUME_TTL)
+    cached = _cache_get("volume_stats", _scan_ttl(_VOLUME_TTL, 300.0))
     if cached is not None:
         return cached
 
@@ -807,7 +969,9 @@ def volume_stats() -> dict:
     return out
 
 
-_ACTIVITY_TTL = 120.0
+# 与 _all_market_rows 的 60s 缓存对齐: 涨跌统计/换手量比本来就是那份全量快照的派生物,
+# 自己的 TTL 更长只会让这两张卡比底层数据更旧 (盘中最多滞后 2 分钟), 而请求量不变。
+_ACTIVITY_TTL = 60.0
 _TURNOVER_HIGH = 5.0      # 换手率 ≥5% 记「高换手」
 _VOL_RATIO_HIGH = 1.5     # 量比 ≥1.5 记「放量」
 _VOL_RATIO_LOW = 0.7      # 量比 ≤0.7 记「缩量」
@@ -827,28 +991,359 @@ def _median(vals: list[float]) -> float | None:
     return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2
 
 
+# ===== 全市场行情: 腾讯主源, 东财降级 =====
+# 2026-11-30 起东财 push2 (clist / ulist) 对本机整段 RST, 而腾讯批量报价一次可带
+# 120 只、0.2s 返回, 字段还比东财更全 (成交额 f6 / 换手率 f8 / 总股本 / 流通股本都在)。
+# 因此全市场扫描改以腾讯为主源; 东财那套分页逻辑整体保留为兜底。
+# 两者输出统一成东财的 f 字段字典, 下游 activity_stats / dispatch_stats / ranking
+# 一行都不用改 —— 换源不该让「口径」跟着变两次。
+
+_TX_BATCH_SIZE = 120
+_TX_BATCH_WORKERS = 6
+# 腾讯美股报价字段下标 (自 0 起, 已逐只与日K、股本交叉核对):
+#   2 带后缀代码 3 现价 4 昨收 5 开盘 6 量 30 时间 31 涨跌额 32 涨跌幅
+#   33 最高 34 最低 35 币种 36 量(重复) 37 成交额(美元) 38 换手率% 39 市盈率
+#   62 总股本 63 流通股本
+_TX_FULL, _TX_PRICE, _TX_PREV, _TX_OPEN, _TX_VOL = 2, 3, 4, 5, 6
+_TX_TS, _TX_CHG, _TX_PCT, _TX_HIGH, _TX_LOW = 30, 31, 32, 33, 34
+_TX_AMOUNT, _TX_TURNOVER = 37, 38
+_TX_TOTAL_SH, _TX_FLOAT_SH = 62, 63
+# 交易所后缀 → 东财市场代码, 只为把 f13 填对 (前端用它显示 NASDAQ/NYSE/AMEX)
+_TX_MARKET_CODE = {"OQ": 105, "N": 106, "AM": 107}
+
+_UNIVERSE_TTL = 43200.0   # 名单 12h 一次: 成分变动以天计, 且这份表 2.3MB / 8s
+_UNIVERSE_MIN = 1000      # 低于这个数说明接口返回了残缺页, 宁可沿用旧表也不要缩水
+_universe_state: dict[str, Any] = {"ts": 0.0, "value": None}
+_NASDAQ_SCREENER = (
+    "https://api.nasdaq.com/api/screener/stocks"
+    "?tableonly=true&limit=10000&offset=0&download=true"
+)
+_NASDAQ_HEADERS = {
+    "User-Agent": _HEADERS["User-Agent"],
+    "Accept": "application/json, text/plain, */*",
+    "Referer": "https://www.nasdaq.com/",
+}
+
+
+def _http_json_headers(url: str, headers: dict[str, str], *, timeout: float = 20.0) -> Any:
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+    if not raw:
+        raise UsMarketError(f"empty response: {url}")
+    return json.loads(raw.decode("utf-8", "replace"))
+
+
+def _us_universe() -> list[str]:
+    """全市场股票代码表 (NASDAQ / NYSE / AMEX)。
+
+    名单来自 Nasdaq 官方 screener, 实测 7,372 只 / 2.3MB / ~8s。原表混了 ETF、
+    SPAC 的权证(W)/单位(U)/权利(R), 直接进统计会把家数抬高约 1,300 只 —— 这些标的
+    几乎不动, 会把「平盘」比例灌水。过滤规则: sector 为空的一律不要 (ETF/优先股),
+    长代码去掉 W/U/R 结尾。过滤后 6,039 只, 与东财原口径 5,541 只同一量级,
+    实测涨跌比 3.40:1 vs 东财 3.60:1。
+
+    缓存命中也回写来源, 否则降级后仍报官方 —— 与成分名单那次踩的是同一个坑。
+    """
+    age = time.time() - float(_universe_state["ts"] or 0)
+    if _universe_state["value"] and age <= _UNIVERSE_TTL:
+        return _universe_state["value"]
+    try:
+        payload = _http_json_headers(_NASDAQ_SCREENER, _NASDAQ_HEADERS, timeout=40.0)
+        rows = ((payload.get("data") or {}).get("rows")) or []
+        codes: list[str] = []
+        for r in rows:
+            sym = str(r.get("symbol") or "").strip().upper()
+            if not sym or not (r.get("sector") or "").strip():
+                continue
+            # SPAC 的权证/权利: 名单里以 `.WS` 这种带点形式出现 (AAC.WS 等 40 余只),
+            # 腾讯报价也不认, 留着只会白占批次。真正的分股 BRK.B / BF.B 不受影响。
+            if sym.rsplit(".", 1)[-1] in ("WS", "WT", "RT"):
+                continue
+            if len(sym) > 4 and sym.endswith(("W", "U", "R")):
+                continue
+            codes.append(sym)
+        if len(codes) < _UNIVERSE_MIN:
+            raise UsMarketError(f"Nasdaq 名单过短: {len(codes)}")
+        _universe_state.update(ts=time.time(), value=codes)
+        logger.info("us_market: 名单 %s 只 (Nasdaq screener)", len(codes))
+        return codes
+    except Exception as exc:  # noqa: BLE001 - 名单拿不到时用上次的, 没有就抛
+        if _universe_state["value"]:
+            logger.warning("us_market: 名单刷新失败, 沿用旧表 %s 只: %s",
+                           len(_universe_state["value"]), exc)
+            return _universe_state["value"]
+        raise UsMarketError(f"全市场名单不可用: {exc}") from exc
+
+
+def _tx_batch(codes: list[str]) -> list[list[str]]:
+    """一次批量报价 (最多 120 只)。返回腾讯原始字段数组。"""
+    url = f"{_TX_QUOTE}{','.join('us' + c for c in codes)}"
+    text = _http_text(url, timeout=20.0, encoding="gbk")
+    out: list[list[str]] = []
+    for line in text.splitlines():
+        if '="' not in line or "none_match" in line:
+            continue
+        fields = line.split('="', 1)[1].rstrip('";').split("~")
+        # 少于 64 位的是退市/无股本的长尾标的, 拿不到市值, 留着只会污染加权
+        if len(fields) < 64:
+            continue
+        out.append(fields)
+    return out
+
+
+def _tx_em_row(fields: list[str], perf: dict[str, dict] | None) -> dict | None:
+    """腾讯字段 → 东财 f 字段字典, 让下游三个统计函数零改动复用。"""
+    def at(idx: int) -> float | None:
+        try:
+            return float(fields[idx])
+        except (IndexError, TypeError, ValueError):
+            return None
+
+    price, pct = at(_TX_PRICE), at(_TX_PCT)
+    if price is None or pct is None or price <= 0:
+        return None
+    # 腾讯报价第 2 位是 `AAPL.OQ` (不带 us 前缀), 日K 接口要的是 `usAAPL.OQ`;
+    # 这里补上前缀, 顺手把 symbol 与后缀拆出来判市场。
+    raw = str(fields[_TX_FULL] or "")
+    sym, _, suffix = raw.partition(".")
+    if not sym:
+        return None
+    full = f"us{raw}"
+    total_sh, float_sh = at(_TX_TOTAL_SH), at(_TX_FLOAT_SH)
+    p = (perf or {}).get(sym) or {}
+    return {
+        "f2": price,
+        "f3": pct,
+        "f5": at(_TX_VOL),
+        "f6": at(_TX_AMOUNT),
+        "f8": at(_TX_TURNOVER),
+        "f10": p.get("vol_ratio"),
+        "f12": sym,
+        "f13": _TX_MARKET_CODE.get(suffix),
+        "f14": str(fields[1] or sym),
+        "f18": at(_TX_PREV),
+        "f20": price * total_sh if total_sh else None,
+        "f21": price * float_sh if float_sh else None,
+        "f24": p.get("chg60"),
+        "f25": p.get("chg_ytd"),
+        "_full": full,
+    }
+
+
+# --- 日K派生: 60日涨幅 / YTD / 5日均量 ---
+# 这三个字段腾讯报价里没有, 只能逐只读日K。全市场 5,764 只按 8 并发实测约 110s,
+# 对首屏不可接受, 所以: 只算市值前 _PERF_LIMIT 只 (覆盖绝大部分市值与成交), 后台
+# 异步跑, 结果缓存 6 小时 (这三个量都是日频, 盘中不变)。首次请求返回 None, 前端
+# 按 pending 展示; 拿到后一直复用, 不再重算。
+_PERF_TTL = 21600.0
+_PERF_LIMIT = 1000       # 市值前 1000 只, 约占全市场市值九成, 估分布够用; 实测 ~24s
+_PERF_WORKERS = 8
+_PERF_BARS = 260          # 覆盖一年, 才能算 YTD
+_perf_state: dict[str, Any] = {
+    "pending": False, "ts": 0.0, "value": None, "error": None, "progress": 0,
+}
+_perf_lock = threading.Lock()
+
+
+def _tx_daily_bars(full: str, days: int) -> list[list[Any]]:
+    """腾讯日K原始行 (含当日未收盘 bar)。字段序: [日期, 开, 收, 高, 低, 量, ...]。"""
+    count = max(30, min(int(days), 1000))
+    payload = _http_json_url(
+        f"{_TX_DAILY}?param={urllib.parse.quote(full)},day,,,{count},hfq", timeout=15.0
+    )
+    node = (payload.get("data") or {}).get(full) or {}
+    rows = node.get("day") or node.get("qfqday") or []
+    return [r for r in rows if isinstance(r, list) and len(r) >= 6]
+
+
+def _perf_one(full: str, progress: float) -> dict | None:
+    """单只: 60日涨幅 / YTD涨幅 / 5日均量。"""
+    try:
+        bars = _tx_daily_bars(full, _PERF_BARS)
+    except Exception:  # noqa: BLE001 - 单只失败不影响整体
+        return None
+    closes: list[float] = []
+    vols: list[float] = []
+    for r in bars:
+        try:
+            c, v = float(r[2]), float(r[5])
+        except (TypeError, ValueError):
+            continue
+        if c > 0:
+            closes.append(c)
+            vols.append(v)
+    if len(closes) < 6:
+        return None
+    out: dict[str, Any] = {
+        "chg60": round((closes[-1] / closes[-61] - 1) * 100, 2) if len(closes) >= 61 else None,
+        "chg_ytd": None,
+    }
+    # 5 日均量取「不含当日」的前 5 根, 否则当日半根量会把分母压低
+    if len(vols) >= 6:
+        base = sum(vols[-6:-1]) / 5
+        out["avg5"] = base or None
+        today = vols[-1]
+        # 与东财 f10 同口径: 按已过时段折算; 半日市的二次修正交给 activity_stats
+        out["vol_ratio"] = (
+            round(today / (base * progress), 2) if base and progress else None
+        )
+    # YTD: 找到当年第一根
+    year = datetime.now(US_TZ).year
+    for r in bars:
+        if str(r[0])[:4] == str(year):
+            try:
+                first = float(r[2])
+            except (TypeError, ValueError):
+                break
+            if first > 0:
+                out["chg_ytd"] = round((closes[-1] / first - 1) * 100, 2)
+            break
+    return out
+
+
+def _refresh_perf_async(rows: list[dict]) -> None:
+    """后台跑日K派生, 按市值取前 _PERF_LIMIT 只。"""
+    with _perf_lock:
+        if _perf_state["pending"]:
+            return
+        _perf_state.update(pending=True, progress=0, error=None)
+    targets = sorted(
+        (r for r in rows if r.get("_full")),
+        key=lambda r: -(r.get("f20") or 0),
+    )[:_PERF_LIMIT]
+    pairs = [(str(r["f12"]), str(r["_full"])) for r in targets]
+
+    def run() -> None:
+        out: dict[str, dict] = {}
+        done = 0
+        # 盘口进度在整轮里只算一次: _session_info 要读指数日K, 逐只调用会凭空多出
+        # 1500 次请求, 而且同一轮里每只的 progress 本就该一致
+        try:
+            progress = max(0.02, _session_info()["pct"] / 100.0)
+        except Exception:  # noqa: BLE001
+            progress = 1.0
+        try:
+            def one(item: tuple[str, str]) -> tuple[str, dict | None]:
+                return item[0], _perf_one(item[1], progress)
+
+            with ThreadPoolExecutor(max_workers=_PERF_WORKERS) as pool:
+                for sym, val in pool.map(one, pairs):
+                    done += 1
+                    if done % 100 == 0:
+                        _perf_state["progress"] = done
+                    if val:
+                        out[sym] = val
+            if not out:
+                raise UsMarketError("日K派生全部为空")
+            with _perf_lock:
+                _perf_state.update(
+                    pending=False, ts=time.time(), value=out, error=None, progress=len(pairs)
+                )
+            logger.info("us_market: 日K派生完成 %s/%s 只", len(out), len(pairs))
+        except Exception as exc:  # noqa: BLE001
+            with _perf_lock:
+                _perf_state.update(pending=False, error=str(exc))
+            logger.warning("us_market: 日K派生失败: %s", exc)
+
+    threading.Thread(target=run, name="us-perf", daemon=True).start()
+
+
+def _perf_snapshot(rows: list[dict]) -> dict[str, dict] | None:
+    """日K派生快照; 过期则触发后台刷新并返回旧值 (可能为 None)。"""
+    age = time.time() - float(_perf_state["ts"] or 0)
+    fresh = _perf_state["value"] is not None and age <= _PERF_TTL
+    if not fresh and not _perf_state["pending"]:
+        _refresh_perf_async(rows)
+    return _perf_state["value"]
+
+
+def _tx_all_rows() -> list[dict]:
+    """腾讯全市场扫描: 名单 + 120 只/批 × 6 并发 (实测 6,039 只 → 命中 5,764 / 1.6s)。"""
+    codes = _us_universe()
+    chunks = [codes[i:i + _TX_BATCH_SIZE] for i in range(0, len(codes), _TX_BATCH_SIZE)]
+
+    def fetch(chunk: list[str]) -> list[list[str]]:
+        try:
+            return _tx_batch(chunk)
+        except Exception as exc:  # noqa: BLE001 - 单批失败只丢这一批
+            logger.warning("us_market: 批量报价失败 (%s 只): %s", len(chunk), exc)
+            return []
+
+    raw: list[list[str]] = []
+    with ThreadPoolExecutor(max_workers=_TX_BATCH_WORKERS) as pool:
+        for part in pool.map(fetch, chunks):
+            raw.extend(part)
+    if not raw:
+        raise UsMarketError("腾讯批量报价全部为空")
+
+    rows = [r for r in (_tx_em_row(f, None) for f in raw) if r]
+    if not rows:
+        raise UsMarketError("腾讯批量报价无可解析行")
+
+    perf = _perf_snapshot(rows)
+    if perf:
+        for r in rows:
+            p = perf.get(str(r["f12"]))
+            if not p:
+                continue
+            r["f10"] = p.get("vol_ratio")
+            r["f24"] = p.get("chg60")
+            r["f25"] = p.get("chg_ytd")
+    return rows
+
+
+_scan_lock = threading.Lock()
+
+
 def _all_market_rows() -> list[dict]:
+    """全市场行情, 腾讯优先, 东财兜底。
+
+    两个源都输出东财 f 字段, 调用方无需感知来源差异; `source` 记在 overview 顶层。
+    加单飞锁: overview 里 4 个区块 (涨跌/换手/背离/榜单) 会并发调这里, 缓存全失效时
+    不加锁就是 4 份全量扫描同时打上游 —— 这正是当初把东财打到限流的模式。
+    """
+    with _scan_lock:
+        cached = _cache_get("all_rows", _scan_ttl(60.0, 300.0))
+        if cached is not None:
+            return cached
+        rows: list[dict] = []
+        try:
+            rows = _tx_all_rows()
+            _cache_put("all_rows_src", "tencent")
+        except Exception as exc:  # noqa: BLE001 - 腾讯不通时回落到东财
+            logger.warning("us_market: 腾讯全市场失败, 回落东财: %s", exc)
+            rows = _em_all_rows()
+            _cache_put("all_rows_src", "eastmoney")
+        _cache_put("all_rows", rows)
+        return rows
+
+
+def _em_all_rows() -> list[dict]:
     """全市场分页拉取 (实测 5,541 只 / 56 页 / 8 并发约 1.4s)。
 
     换手率、量比、60日涨幅这些「分布型」指标必须看全量: 二分法只能定位涨跌零轴,
     给不出中位数与分位; 用榜单前 30 只代替则会系统性偏向极端值。
 
-    加 60s 缓存: 背离度与换手统计都要用这份全量, 不缓存的话同一轮 overview 会扫两遍
+    加缓存: 背离度与换手统计都要用这份全量, 不缓存的话同一轮 overview 会扫两遍
     (5,541 只 × 2 = 112 次分页请求), 冷启动直接翻倍。
+
+    盘中 120s / 休市 300s, 并发 4 —— 这三个数是为「不被东财限流」定的, 不是性能调参:
+    全市场是 56 页, 按 60s 一轮 × 8 并发相当于每小时 ~3,400 次分页, 连跑几小时就会被
+    按 IP 掐 (2026-11-30 实测)。这份数据的用途是「分布」(中位数/涨跌家数/换手分布),
+    2 分钟的滞后对分布几乎没有影响; 真正的秒级实时由指数、榜单、腾讯报价承担。
     """
-    cached = _cache_get("all_rows", 60.0)
-    if cached is not None:
-        return cached
     fields = "f3,f5,f6,f8,f10,f12,f13,f14,f20,f24,f25"
 
     def fetch(pn: int) -> tuple[int, list[dict]]:
-        payload = _http_json(
+        payload = _em_json(
             f"{_PUSH2}/clist/get",
             {
                 "pn": pn, "pz": _PAGE_SIZE, "po": 1, "np": 1,
                 "fltt": 2, "invt": 2, "fid": "f6", "fs": _STOCK_FS, "fields": fields,
             },
             timeout=12.0,
+            attempts=2,
         )
         data = payload.get("data") or {}
         return int(data.get("total") or 0), (data.get("diff") or [])
@@ -857,10 +1352,9 @@ def _all_market_rows() -> list[dict]:
     rows = list(first)
     pages = (total + _PAGE_SIZE - 1) // _PAGE_SIZE
     if pages > 1:
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             for _, chunk in pool.map(fetch, range(2, pages + 1)):
                 rows.extend(chunk)
-    _cache_put("all_rows", rows)
     return rows
 
 
@@ -877,7 +1371,7 @@ def activity_stats() -> dict:
     量比在东财已按当日进度折算, 但半日市收盘后仍会整体偏低 (11-27 全市场中位 0.41),
     因此半日市时额外给出 half_day, 由前端提示「不是真缩量」。
     """
-    cached = _cache_get("activity", _ACTIVITY_TTL)
+    cached = _cache_get("activity", _scan_ttl(_ACTIVITY_TTL, 300.0))
     if cached is not None:
         return cached
 
@@ -993,7 +1487,7 @@ def dispatch_stats() -> dict:
     贡献度用同一套市值权重算, 是**估算**: 免费源没有官方指数成分权重, 这里用的是
     全市场市值权重, 所以数值比真实指数贡献略大 (分母含微盘), 只用于排序与定性。
     """
-    cached = _cache_get("dispatch", _DISPATCH_TTL)
+    cached = _cache_get("dispatch", _scan_ttl(_DISPATCH_TTL, 300.0))
     if cached is not None:
         return cached
 
@@ -1924,9 +2418,31 @@ def ranking(kind: str) -> list[dict]:
     if not spec:
         raise UsMarketError(f"unknown ranking: {kind}")
     limit, fid, order = spec
-    cached = _cache_get(f"rank:{kind}", _RANK_TTL)
+    cached = _cache_get(f"rank:{kind}", _scan_ttl(_RANK_TTL, 120.0))
     if cached is not None:
         return cached
+    # 全市场已经在手时直接排序: 比「翻 4 页凑 400 条再筛」更准 —— 涨幅榜前 30 名
+    # 一定落在全量里, 不会因为只翻了 4 页而漏掉排在第 500 位的强势股。
+    try:
+        rows = _all_market_rows()
+    except Exception as exc:  # noqa: BLE001 - 全量不可用才走东财分页
+        logger.warning("us_market: 榜单改用东财分页 (%s): %s", kind, exc)
+        rows = []
+    if rows:
+        picked: list[dict] = []
+        for item in (_quote_row(r) for r in rows):
+            if not item["symbol"]:
+                continue
+            if (item["price"] or 0) < _MIN_PRICE:
+                continue
+            if (item["amount"] or 0) < _MIN_AMOUNT:
+                continue
+            picked.append(item)
+        key = {"f3": "change_pct", "f6": "amount", "f5": "volume"}[fid]
+        picked.sort(key=lambda x: (x.get(key) is None, -(x.get(key) or 0) if order else (x.get(key) or 0)))
+        out = picked[:limit]
+        _cache_put(f"rank:{kind}", out)
+        return out
     # 极端涨跌幅榜被仙股占满, 过滤后常常凑不满一页, 因此最多翻 4 页 (400 条) 凑数
     out: list[dict] = []
     seen: set[str] = set()
@@ -1953,55 +2469,28 @@ def ranking(kind: str) -> list[dict]:
 
 
 def compute_breadth() -> dict:
-    """涨跌家数: 按涨跌幅降序, 二分定位「零轴」所在页, 再在该页内计数。
-
-    列表跨页单调, 因此「全部满足条件的最后一页」可二分得到 (p); 零轴落在 p+1,
-    在该页内数满足条件的条数即可。两次 (>, >=) 相减得出平盘数。
-    页结果在本次计算内复用, 实测总请求 8~11 次。
+    """涨跌家数。全市场行已在手时直接计数 —— 原来那套「按涨跌幅降序二分定位零轴」
+    是东财分页时代的产物 (56 页不能全取, 只能二分省请求), 现在全量一次就位,
+    二分反而多绕一圈且更容易在边界上算错。
     """
-    page_cache: dict[int, list[dict]] = {}
-
-    def page_rows(page: int) -> list[dict]:
-        if page <= 0:
-            return []
-        if page in page_cache:
-            return page_cache[page]
-        _, rows = _rank_page(page, _PAGE_SIZE, "f3", 1)
-        page_cache[page] = rows
-        return rows
-
-    total, first_page = _rank_page(1, _PAGE_SIZE, "f3", 1)
-    page_cache[1] = first_page
-    if total <= 0:
+    try:
+        rows = _all_market_rows()
+    except Exception as exc:  # noqa: BLE001
+        raise UsMarketError(f"涨跌家数不可用: {exc}") from exc
+    if not rows:
         return {"total": 0, "up": 0, "down": 0, "flat": 0, "up_pct": None}
-
-    pages = max(1, (total + _PAGE_SIZE - 1) // _PAGE_SIZE)
-
-    def count_where(*, inclusive_zero: bool) -> int:
-        def ok(value: float) -> bool:
-            return value >= 0 if inclusive_zero else value > 0
-
-        lo, hi, last_full = 1, pages, 0
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            values = [v for v in (_num(r.get("f3")) for r in page_rows(mid)) if v is not None]
-            if not values:
-                hi = mid - 1
-                continue
-            if all(ok(v) for v in values):
-                last_full = mid
-                lo = mid + 1
-            else:
-                hi = mid - 1
-        if last_full >= pages:
-            return total  # 全市场都满足 (极端普涨/普跌)
-        cross = page_rows(last_full + 1)
-        return last_full * _PAGE_SIZE + sum(1 for r in cross if ok(_num(r.get("f3")) or 0.0))
-
-    up = count_where(inclusive_zero=False)
-    up_plus_flat = count_where(inclusive_zero=True)
-    flat = max(0, up_plus_flat - up)
-    down = max(0, total - up - flat)
+    up = down = flat = 0
+    for r in rows:
+        v = _num(r.get("f3"))
+        if v is None:
+            continue
+        if v > 0:
+            up += 1
+        elif v < 0:
+            down += 1
+        else:
+            flat += 1
+    total = up + down + flat
     return {
         "total": total,
         "up": up,
@@ -2082,7 +2571,7 @@ def _daily_from_tencent(code: str, days: int) -> list[dict]:
 
 def _daily_from_eastmoney(secid: str, days: int) -> list[dict]:
     """东财日K兜底 (本机 push2his 整条不可达, 留着备用)。"""
-    payload = _http_json(
+    payload = _em_json(
         f"{_PUSH2HIS}/stock/kline/get",
         {
             "secid": secid,
@@ -2236,10 +2725,31 @@ def daily(symbol: str, days: int = 180) -> dict:
     return out
 
 
+# 区块名 → 该区块自己的缓存键。上游挂掉时用它回退到最后一份成功值,
+# 让页面保持可读 (由 stale 字段标明), 而不是整块空白。
+_STALE_KEY: dict[str, str] = {
+    "indices": "indices",
+    "gainers": "rank:gainers",
+    "losers": "rank:losers",
+    "turnover": "rank:turnover",
+    "volume": "rank:volume",
+    "volume_stats": "volume_stats",
+    "activity": "activity",
+    "dispatch": "dispatch",
+}
+
+
 def overview() -> dict:
-    """一次组装看盘所需全部数据; 单个榜单失败不影响整体。"""
+    """一次组装看盘所需全部数据; 单区块失败只在 errors 里记账, 不整体失败。
+
+    为什么不再「一个区块挂掉就 503」: 2026-11-30 东财按 IP 限流, 13 个区块同时失败,
+    前端整页弹「行情接口不可用」, 连腾讯能给的指数、CNN 恐慌贪婪、CBOE 波动率一起黑了。
+    现在改为: 单区块失败 → 回退该区块上次成功值 (stale) → 仍无值则留空;
+    只有**所有区块都拿不到任何数据**时才 503, 那时确实是全线不可用。
+    """
     started = _now()
     errors: dict[str, str] = {}
+    stale: list[str] = []
 
     def guarded(name: str, fn):
         try:
@@ -2247,6 +2757,12 @@ def overview() -> dict:
         except Exception as exc:  # noqa: BLE001 - 各区块独立降级
             errors[name] = str(exc)
             logger.warning("us overview %s failed: %s", name, exc)
+            key = _STALE_KEY.get(name)
+            if key:
+                last = _cache_peek(key)
+                if last is not None:
+                    stale.append(name)
+                    return last
             return None
 
     with ThreadPoolExecutor(max_workers=13) as pool:
@@ -2286,8 +2802,44 @@ def overview() -> dict:
         "position": result.get("position"),
         "rankings": {k: (result.get(k) or []) for k in ("gainers", "losers", "turnover", "volume")},
         "errors": errors,
+        "stale": sorted(stale),
+        "degraded": bool(errors),
         "took_ms": int((_now() - started) * 1000),
     }
-    if not body["indices"] and errors:
-        raise UsMarketError("; ".join(f"{k}: {v}" for k, v in errors.items()))
+    # 顶层 source 记「指数实际来自哪个源」: 东财挂掉时指数由腾讯兜底, 报 eastmoney 会误导。
+    idx_src = next((t.get("source") for t in body["indices"] if t.get("source")), None)
+    if idx_src:
+        body["source"] = idx_src
+    # 全市场扫描是另一条链路 (涨跌统计/换手/背离/榜单都从它派生), 来源单独标,
+    # 否则腾讯行情 + 东财指数这种混合状态下, 一个 source 说不清数是谁给的。
+    body["scan_source"] = _cache_peek("all_rows_src") or None
+    has_data = bool(
+        body["indices"]
+        or body["rankings"]["gainers"]
+        or body["rankings"]["losers"]
+        or body["rankings"]["turnover"]
+        or body["rankings"]["volume"]
+        or body["activity"]
+        or body["dispatch"]
+        or body["volume_stats"]
+        or body["sentiment"]
+        or body["volatility"]
+        or body["fear_greed"]
+    )
+    if not has_data:
+        raise UsMarketError("; ".join(f"{k}: {v}" for k, v in errors.items()) or "行情数据全部不可用")
     return body
+
+
+def warm_up() -> None:
+    """启动预热: 名单(7s) + 全市场批量报价(1.6s) + 日K派生(后台 25s)。
+
+    这三步都是首屏硬成本, 且清单 12h、日K派生 6h 才失效。启动时先跑一轮,
+    用户第一次打开 /us 看到的就是热缓存。任何一步失败都静默 —— 页面被打开时
+    会自己再触发, 不该让预热异常影响服务启动。
+    """
+    try:
+        _us_universe()
+        _all_market_rows()
+    except Exception as exc:  # noqa: BLE001 - 预热失败不影响服务
+        logger.debug("us_market: 预热跳过 (%s)", exc)
