@@ -12,8 +12,9 @@ const MARKETS = [
 
 type MarketId = (typeof MARKETS)[number]['id']
 
-/** 当前市场: /us 及其子路径归美股, 其余一律归 A 股。 */
-function useActiveMarket(): MarketId {
+/** 当前市场: /us 及其子路径归美股, 其余一律归 A 股。
+ *  侧栏用它决定底部行情显示哪套指数、导航区是否标注「A 股工具」。 */
+export function useActiveMarket(): MarketId {
   const { pathname } = useLocation()
   return pathname === '/us' || pathname.startsWith('/us/') ? 'us' : 'cn'
 }

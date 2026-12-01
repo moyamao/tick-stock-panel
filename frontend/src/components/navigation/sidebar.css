@@ -143,6 +143,21 @@ html.dark :is(.tsp-sidebar, .tsp-nav-flyout, .tsp-sidebar-trigger) {
   font-weight: 600;
 }
 
+/* 切换器与下方内容分开: 上面是面板切换, 下面是内容/工具 */
+.tsp-market-switch + .tsp-sidebar-scroller {
+  border-block-start: 1px solid var(--sidebar-line);
+}
+
+/* 美股页导航分组标题 —— 说明下方入口属于 A 股, 否则切换器看着像把整条菜单都切了 */
+.tsp-sidebar-group-title {
+  margin: 2px 0 4px;
+  padding-inline: 8px;
+  color: var(--sidebar-note);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+
 .tsp-sidebar-tools {
   flex: none;
   margin-inline: 8px;

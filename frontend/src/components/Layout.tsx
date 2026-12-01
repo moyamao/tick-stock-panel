@@ -33,7 +33,7 @@ import { seedHiddenForNewUser } from '@/lib/navOrder'
 import { navPageIds, resolveNavLayout, visibleNavLayout, type NavGroup } from '@/lib/navLayout'
 import { getNavigationEntries, type NavigationEntry } from '@/lib/navigation'
 import { NavFolder } from './navigation/NavFolder'
-import { MarketSwitch } from './navigation/MarketSwitch'
+import { MarketSwitch, useActiveMarket } from './navigation/MarketSwitch'
 import {
   Activity,
   Settings,
@@ -53,7 +53,7 @@ import {
   HardDriveDownload,
 } from 'lucide-react'
 import { Logo } from './Logo'
-import { api, type CapabilityMatrix, type IndexQuote } from '@/lib/api'
+import { api, type CapabilityMatrix, type IndexQuote, type UsIndexTile } from '@/lib/api'
 import { cn } from '@/lib/cn'
 import { useIsDesktop } from '@/lib/useMediaQuery'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
@@ -153,8 +153,52 @@ function SidebarIndexQuotes({ rows, items }: { rows: IndexQuote[] | undefined; i
   )
 }
 
-// ===== 头部快捷行: 数据同步入口 (描边分段按钮, 与扩展快捷方式并排成组) =====
-// 点击直达 /data; 同步中转圈 / 刚完成绿勾, 空闲无角标保持安静。
+/** 美股指数的侧栏短名 —— 侧栏名字列只有 ~80px, 「纳斯达克100」会被截成
+ *  「纳斯达克10…」, 所以显示层压到 4 字内, 全名仍留在 title 里。 */
+const US_SIDEBAR_SHORT_NAME: Record<string, string> = {
+  SPX: '标普500',
+  NDX: '纳指100',
+  DJIA: '道琼斯',
+  IWM: '罗素2000',
+}
+
+/** 美股页侧栏底部的四大指数 —— 与 A 股那组同构, 但点位/涨跌幅来自 /api/us/overview,
+ *  点击回到美股看盘页。罗素2000 是 IWM 代理, 只在 title 里标注, 避免侧栏文字拥挤。 */
+function UsSidebarIndexQuotes({ tiles }: { tiles: UsIndexTile[] | undefined }) {
+  const rows = tiles ?? []
+  if (rows.length === 0) {
+    // 冷启动 overview 要 3s 左右: 先占住四行高度, 切市场时侧栏不跳。
+    return (
+      <div className="tsp-sidebar-indices" aria-hidden="true">
+        {['a', 'b', 'c', 'd'].map(k => (
+          <div key={k} className="tsp-sidebar-index opacity-40">
+            <span className="truncate text-secondary">—</span>
+            <span className="truncate text-right font-mono text-[10px] tabular-nums">—</span>
+            <span className="truncate text-right font-mono text-[10px] tabular-nums">—</span>
+          </div>
+        ))}
+      </div>
+    )
+  }
+  return (
+    <div className="tsp-sidebar-indices" aria-label="美股指数" role="group">
+      {rows.map(t => (
+        <Link
+          key={t.code}
+          to="/us"
+          className="tsp-sidebar-index"
+          title={`${t.name} ${t.code}${t.proxy ? '（IWM 代理）' : ''}`}
+        >
+          <span className="truncate text-secondary">{US_SIDEBAR_SHORT_NAME[t.code] ?? t.name}</span>
+          <span className="truncate text-right font-mono text-[10px] tabular-nums text-foreground">{fmtIndexValue(t.price)}</span>
+          <span className={cn('truncate text-right font-mono text-[10px] tabular-nums', indexPctClass(t.change_pct))}>{fmtIndexPct(t.change_pct)}</span>
+        </Link>
+      ))}
+    </div>
+  )
+}
+
+// ===== 头部快捷行: 数据同步入口 (描边分段按钮, 与扩展快捷方式并排成组) =====// 点击直达 /data; 同步中转圈 / 刚完成绿勾, 空闲无角标保持安静。
 function QuickDataEntry({ syncing, justDone }: { syncing: boolean; justDone: boolean }) {
   return (
     <Link
@@ -374,6 +418,18 @@ export function Layout() {
     staleTime: 60_000,
   })
   const watchlistGroups = watchlistGroupsData?.groups ?? []
+
+  // 侧栏跟随市场: 美股页底部换成美股指数, 导航区标注「A 股工具」。
+  // 与 UsMarket 页共用 QK.usOverview, 两个 observer 只发一次请求; 非美股页整段禁用。
+  const market = useActiveMarket()
+  const usOverview = useQuery({
+    queryKey: QK.usOverview,
+    queryFn: api.usOverview,
+    enabled: market === 'us',
+    staleTime: 5000,
+    refetchInterval: 15000,
+    retry: 1,
+  })
   // 自选二级菜单展开状态 — 默认当前在自选页时展开
   const [watchlistNavExpanded, setWatchlistNavExpanded] = useState(location.pathname === '/watchlist')
 
@@ -597,6 +653,13 @@ export function Layout() {
   const realtimeIndicatorClass = realtimeActive
     ? 'bg-bear'
     : realtimeEnabled || isPaused
+      ? 'bg-warning/70'
+      : 'bg-muted'
+  // 美股盘面状态点: open 用与 A 股实时相同的绿点, 盘前/盘后琥珀, 休市灰。
+  const usState = usOverview.data?.market.state
+  const usMarketDotClass = usState === 'open'
+    ? 'bg-bear'
+    : usState === 'pre' || usState === 'post'
       ? 'bg-warning/70'
       : 'bg-muted'
   const realtimeToggleTitle = isPaused
@@ -855,6 +918,11 @@ export function Layout() {
           )}
 
           <nav id="tsp-sidebar-navigation" aria-label="主导航" className="tsp-sidebar-nav">
+            {market === 'us' && !railMode && (
+              // 美股页保留 A 股工具入口 (自选/回测等与市场无关), 但先标归属:
+              // 不标的话, 切换器看着像把下面整条菜单也切到了美股。
+              <p className="tsp-sidebar-group-title">A 股工具</p>
+            )}
             {visibleLayout.items.map(node => {
               if (node.type === 'page') {
                 const entry = navById.get(node.id)
@@ -883,6 +951,8 @@ export function Layout() {
           </nav>
 
           {railMode ? (
+            // 美股页的 rail 不显示实时行情开关 —— 它控的是 A 股轮询, 在这个页面无从判断
+            market === 'us' ? null : (
             <div className="tsp-sidebar-rail-market">
               <button
                 type="button"
@@ -899,6 +969,20 @@ export function Layout() {
                 <span className={`absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full ${realtimeIndicatorClass}`} aria-hidden="true" />
               </button>
             </div>
+            )
+          ) : market === 'us' ? (
+            // 美股页底部换美股四大指数: A 股实时状态那套 (数据源/开关/四大 A 股指数)
+            // 在这页既看不懂也用不上, 直接整块替换而不是叠在下面。
+            <section className="tsp-sidebar-market" aria-label="美股行情">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${usMarketDotClass}`} aria-hidden="true" />
+                  <span className="tsp-sidebar-market-title">美股行情</span>
+                </div>
+                <span className="tsp-sidebar-note shrink-0 text-[11px]">{usOverview.data?.market.label ?? '加载中'}</span>
+              </div>
+              <UsSidebarIndexQuotes tiles={usOverview.data?.indices} />
+            </section>
           ) : (
             <section className="tsp-sidebar-market" aria-label="实时行情">
               {realtimeUnavailable && !realtimeProviderName ? (
