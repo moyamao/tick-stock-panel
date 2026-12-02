@@ -23,6 +23,10 @@ export default defineConfig({
   server: {
     host: '0.0.0.0',   // dev.sh / dev.ps1 会用 CLI --host 覆盖
     port: 3011,
+    // 手机/Tailscale 访问: 用 MagicDNS 域名 (mac-m4.xxx.ts.net) 时 Vite 会做 Host
+    // 校验并直接返回 403 "Blocked request"。前导点的通配表示允许整个 tailnet 域;
+    // 局域网 IP / localhost 本来就在默认白名单里, 不受影响。
+    allowedHosts: ['.ts.net'],
     proxy: {
       // dev 时 /api 转发到与启动脚本相同的 FastAPI 地址
       '/api': {

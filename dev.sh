@@ -258,6 +258,20 @@ PIDS+=("$!")
 ) &
 PIDS+=("$!")
 
+# ===== 4.5 防睡眠 (手机/外网访问的前提) =====
+# 面板要能被手机通过 Tailscale 随时访问, 服务就得常驻; 但本机电源策略是
+# sleep=1min, 闲置一分钟系统即睡眠, 网络随即断开。用 caffeinate -s 兜住:
+#   - -s 只在 AC 电源下阻止「系统空闲睡眠」; 拔电后仍可正常睡眠, 不牺牲续航
+#   - 不单独注册 launchd job: 本机对新注册一律返回 "5: Input/output error"
+#     (plist 经 plutil 校验通过也一样, 只有既有的 com.mhy.tsp.platform 能跑),
+#     所以挂在已被托管的 dev.sh 进程树下, 由 cleanup 的 kill_tree 统一回收。
+#   - 合盖(clamshell)仍会睡, 那是硬件行为, 需 `sudo pmset -a disablesleep 1` 才能免除。
+# 想临时关掉: TSP_KEEP_AWAKE=0 ./dev.sh
+if [ "${TSP_KEEP_AWAKE:-1}" = "1" ] && command -v caffeinate >/dev/null 2>&1; then
+  caffeinate -s &
+  PIDS+=("$!")
+fi
+
 # ===== 5. 生命周期守护 =====
 # 原来的写法是 `if wait -n; then cleanup; else wait; fi`，这里有两个必须修掉的坑:
 #   1) macOS /bin/bash 是 3.2.57，没有 `wait -n` (4.3+ 才有)。它会报 invalid option
