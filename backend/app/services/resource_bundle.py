@@ -196,6 +196,10 @@ def collect_resources(
                 raise StrategyBundleError(str(exc)) from exc
             summary.warnings.append(f"composite 子策略 {sid} 不存在, 未打包")
             return
+        from app.strategy_library import is_local
+
+        if is_local(child.file_path):
+            raise StrategyBundleError("本机策略及其组合不可打包导出")
         rel = _strategy_rel_path(data_dir, child)
         if rel is None:
             if root:
@@ -415,6 +419,43 @@ def _strategy_refs_from_code(code: str, *, include_signal_outputs: bool = True) 
             elif value.startswith(("csg_", "csgi_", "signal_")):
                 signal_refs.append(value)
     return factor_refs, signal_refs
+
+
+def _strategy_produced_columns(code: str) -> set[str]:
+    """AST 提取策略源码内通过 Polars alias / with_columns / select / rename 自产的临时列名。
+
+    仅用于豁免策略内部现算的评分列 (如 convergence), 避免批量导出预检误报缺失依赖;
+    显式外部因子/信号命名空间前缀 (uf_/cf_/ext_/csg_/csgi_/signal_) 不在此列。
+    """
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return set()
+    produced: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        attr = node.func.attr
+        if attr == "alias" and node.args:
+            first = node.args[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str):
+                produced.add(first.value)
+        elif attr in ("with_columns", "select"):
+            for kw in node.keywords:
+                if kw.arg:
+                    produced.add(kw.arg)
+        elif attr == "rename" and node.args:
+            try:
+                mapping = ast.literal_eval(node.args[0])
+            except (ValueError, SyntaxError):
+                mapping = None
+            if isinstance(mapping, dict):
+                produced.update(v for v in mapping.values() if isinstance(v, str))
+    return {
+        name
+        for name in produced
+        if name and not name.startswith(("uf_", "cf_", "ext_", "csg_", "csgi_", "signal_"))
+    }
 
 
 def _archive(items: dict[str, bytes], manifest: dict) -> bytes:
@@ -775,13 +816,19 @@ def _analyze(resources: dict[str, dict]) -> dict[str, registry.FactorSpec]:
 
         resolving_local: set[tuple[str, str]] = set()
 
-        def field(item: dict, ref: str, *, is_signal: bool = False) -> None:
+        def field(
+            item: dict,
+            ref: str,
+            *,
+            is_signal: bool = False,
+            self_produced: set[str] | None = None,
+        ) -> None:
             signal = _match_signal(ref, signal_keys) if is_signal or ref.startswith(("csg_", "csgi_", "signal_")) else None
             if signal is not None:
                 key = f"signal:{signal['id']}"
             elif ref in factors:
                 key = f"factor:{ref}"
-            elif ref in known:
+            elif ref in known or (not is_signal and self_produced and ref in self_produced):
                 return
             else:
                 item["issues"].append(f"缺少依赖: {ref}")
@@ -834,8 +881,11 @@ def _analyze(resources: dict[str, dict]) -> dict[str, registry.FactorSpec]:
                     metadata = values.get("META")
                     native_signals = values.get("EXECUTION_BACKEND", metadata.get("execution_backend") if isinstance(metadata, dict) else None) == "matrix_native"
                     factor_refs, signal_refs = _strategy_refs_from_code(code, include_signal_outputs=not native_signals)
+                    produced = _strategy_produced_columns(code)
+                    for helper in helpers:
+                        produced.update(_strategy_produced_columns(helper["payload"].decode("utf-8-sig")))
                     for ref in factor_refs:
-                        field(item, ref)
+                        field(item, ref, self_produced=produced)
                     for ref in signal_refs:
                         field(item, ref, is_signal=True)
                     if kind == "code":
@@ -847,9 +897,9 @@ def _analyze(resources: dict[str, dict]) -> dict[str, registry.FactorSpec]:
                     if settings_key in resources:
                         item["dependencies"].append(settings_key)
                     for ref in override.get("scoring") or {}:
-                        field(item, str(ref))
+                        field(item, str(ref), self_produced=produced)
                     for ref in _condition_refs(override.get("overlay_filter") or []):
-                        field(item, ref)
+                        field(item, ref, self_produced=produced)
                     for ref in ([] if native_signals else [*(override.get("entry_signals") or []), *(override.get("exit_signals") or [])]):
                         field(item, str(ref), is_signal=True)
                     children = override.get("children") or values.get("META", {}).get("children") or []

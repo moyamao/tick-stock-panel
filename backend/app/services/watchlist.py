@@ -18,15 +18,16 @@ import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
 import polars as pl
 
 from app.config import settings
-from app.tickflow.capabilities import Cap, CapabilitySet
+from app.data_providers.capability_set import Cap, CapabilitySet
+from app.data_providers.rate_limits import chunked, resolve_limit
 from app.tickflow.client import get_client
-from app.tickflow.rate_limits import chunked, resolve_limit
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,17 @@ _REVISION = 0
 def revision() -> int:
     """自选/分组数据版本号, 每次写操作递增。"""
     return _REVISION
+
+
+@contextmanager
+def external_write():
+    """备份恢复与常规编辑共用写锁；替换成功后通知监控重新读取。"""
+    global _REVISION
+    with _LOCK:
+        yield
+        _REVISION += 1
+
+
 _MAX_GROUP_NAME_LENGTH = 24
 DEFAULT_GROUP_COLOR = "sky"
 GROUP_COLORS = frozenset({
@@ -83,7 +95,7 @@ def _read_entries() -> pl.DataFrame:
     p = _path()
     if not p.exists():
         return _empty_entries()
-    df = pl.read_parquet(p)
+    df = pl.read_parquet(p, glob=False)
     # 旧 schema 兼容: 单值 group_id → group_ids=[gid]; 两列都缺 → 空列表
     if "group_ids" not in df.columns:
         old = df["group_id"].to_list() if "group_id" in df.columns else [None] * df.height
@@ -105,7 +117,7 @@ def _write_entries(df: pl.DataFrame) -> None:
     # 首次从旧 schema 迁移到 group_ids 前, 备份原文件(一次性)
     if p.exists():
         try:
-            if "group_ids" not in pl.read_parquet_schema(p).names():
+            if "group_ids" not in pl.scan_parquet(p, glob=False).collect_schema().names():
                 shutil.copy(p, p.with_suffix(p.suffix + ".bak"))
         except OSError as e:
             logger.warning("watchlist backup before migration failed: %s", e)

@@ -9,12 +9,14 @@ import time
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app import secrets_store
+from app.api.auth import require_management
 from app.data_providers.custom.config import MAX_TIMEOUT
+from app.services import screener_column_profiles
 from app.services.preferences import STOCK_PREVIEW_DAILY_BARS_MAX
 from app.services.stock_info_bar import StockInfoBarLayout
 from app.tickflow import client as tf_client
@@ -29,6 +31,7 @@ from app.tickflow.policy import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
+_MANAGE = [Depends(require_management)]
 
 # 默认端点 —— endpoints.json 列表第一项,UI"当前使用"始终对齐此项。
 # 注意:Free 模式 SDK 实际走 free-api(免费数据通道),但 UI 显示统一用默认节点。
@@ -685,8 +688,11 @@ def get_preferences() -> dict:
         "strategy_monitor_enabled": preferences.get_strategy_monitor_enabled(),
         "strategy_monitor_ids": preferences.get_strategy_monitor_ids(),
         "system_notify_enabled": preferences.get_system_notify_enabled(),
+        "paper_webhook_enabled": preferences.get_paper_webhook_enabled(),
+        "paper_webhook_channels": preferences.get_paper_webhook_channels(),
         "feishu_webhook_url": preferences.get_feishu_webhook_url(),
         "feishu_webhook_secret": preferences.get_feishu_webhook_secret(),
+        "feishu_webhooks": preferences.get_feishu_webhooks(),
         "wecom_webhook_url": preferences.get_wecom_webhook_url(),
         "custom_webhook_url": preferences.get_custom_webhook_url(),
         "custom_webhook_secret_set": bool(secrets_store.get_custom_webhook_secret()),
@@ -699,6 +705,7 @@ def get_preferences() -> dict:
         "webhook_default_channels": preferences.get_webhook_default_channels(),
         "minute_intraday_refresh": preferences.get_minute_intraday_refresh(),
         "stock_preview_daily_bars": preferences.get_stock_preview_daily_bars(),
+        "stock_preview_periods": preferences.get_stock_preview_periods(),
         "stock_info_bar_layout": preferences.load().get("stock_info_bar_layout"),
         "minute_intraday_refresh_interval": preferences.get_minute_intraday_refresh_interval(),
         "monitor_ext_fields": preferences.get_monitor_ext_fields(),
@@ -709,6 +716,7 @@ def get_preferences() -> dict:
         "screener_auto_run": preferences.get_screener_auto_run(),
         "assistant_auto_approve_actions": preferences.get_assistant_auto_approve_actions(),
         "assistant_mask_enabled": preferences.get_assistant_mask_enabled(),
+        "index_intraday_equal_weight_enabled": preferences.get_index_intraday_equal_weight_enabled(),
         "limit_ladder_monitor_enabled": preferences.get_limit_ladder_monitor_enabled(),
         "depth_polling_interval": preferences.get_depth_polling_interval(),
         "depth_finalize_time": preferences.get_depth_finalize_time(),
@@ -782,7 +790,7 @@ def save_plugin_key(req: PluginKeyIn) -> dict:
     with packages.mutation() if external else nullcontext():
         ok, message = custom_sources.probe_plugin_key(name, key)
         if not ok:
-            return {"ok": False, "reason": "invalid", "error": message}
+            return {"ok": False, "reason": "probe_failed" if ok is None else "invalid", "error": message}
         previous = secrets_store.load().get(f"{name}_api_key") if external else None
         secrets_store.save({f"{name}_api_key": key})
         try:
@@ -800,6 +808,7 @@ def save_plugin_key(req: PluginKeyIn) -> dict:
     return {
         "ok": True,
         "api_key_masked": secrets_store.mask(key),
+        "probe_message": message if message and message != "ok" else None,
         "plugin_available": bool(status and status.get("available")),
         "plugin": status,
     }
@@ -825,7 +834,7 @@ def clear_plugin_key(name: str) -> dict:
     }
 
 
-@router.post("/data-sources/reload")
+@router.post("/data-sources/reload", dependencies=_MANAGE)
 def reload_data_sources() -> dict:
     """重新加载 data_sources/*.yaml。"""
     from app.data_providers import custom as custom_sources
@@ -833,7 +842,7 @@ def reload_data_sources() -> dict:
     return list_data_sources()
 
 
-@router.post("/plugins/{name}/install")
+@router.post("/plugins/{name}/install", dependencies=_MANAGE)
 def install_plugin(name: str) -> dict:
     """安装指定插件的依赖 (npm install / pip install), 完成后重新扫描。
 
@@ -852,7 +861,7 @@ def install_plugin(name: str) -> dict:
     return result
 
 
-@router.delete("/plugins/{name}/install")
+@router.delete("/plugins/{name}/install", dependencies=_MANAGE)
 def uninstall_plugin(name: str) -> dict:
     """卸载指定插件的依赖 (删除 node_modules / pip uninstall), 完成后重新扫描。
 
@@ -889,7 +898,7 @@ def get_data_source(name: str) -> dict:
     return cfg
 
 
-@router.post("/data-sources")
+@router.post("/data-sources", dependencies=_MANAGE)
 def save_data_source(req: CustomSourceIn) -> dict:
     """创建或更新一个自定义数据源 yaml, 保存后自动 reload。
 
@@ -917,7 +926,7 @@ def save_data_source(req: CustomSourceIn) -> dict:
     return list_data_sources()
 
 
-@router.delete("/data-sources/{name}")
+@router.delete("/data-sources/{name}", dependencies=_MANAGE)
 def delete_data_source(name: str, request: Request) -> dict:
     """删除一个自定义数据源 yaml, 保存后自动 reload。
 
@@ -947,7 +956,7 @@ def delete_data_source(name: str, request: Request) -> dict:
     return list_data_sources()
 
 
-@router.post("/data-sources/test")
+@router.post("/data-sources/test", dependencies=_MANAGE)
 def test_data_source(req: CustomSourceTestIn) -> dict:
     """试拉自定义数据源，不写盘。"""
     from app.data_providers import custom as custom_sources
@@ -1115,17 +1124,46 @@ def get_screener_result_columns() -> dict:
     return {"columns": cols}
 
 
+@router.get("/preferences/screener-column-profiles")
+def get_screener_column_profiles() -> dict:
+    return screener_column_profiles.read()
+
+
+@router.put("/preferences/screener-column-profiles")
+def update_screener_column_profiles(req: screener_column_profiles.ColumnProfiles) -> dict:
+    try:
+        return {"revision": screener_column_profiles.write(req)}
+    except screener_column_profiles.StaleProfilesError as exc:
+        raise HTTPException(409, "列方案已在其他页面更新，请重新加载后再编辑。") from exc
+
+
 class StockPreviewPrefsIn(BaseModel):
-    stock_preview_daily_bars: int = Field(strict=True, ge=1, le=STOCK_PREVIEW_DAILY_BARS_MAX)
+    stock_preview_daily_bars: int | None = Field(
+        default=None, strict=True, ge=1, le=STOCK_PREVIEW_DAILY_BARS_MAX
+    )
+    stock_preview_periods: dict | None = None
 
 
 @router.put("/preferences/stock-preview")
 def update_stock_preview_preferences(req: StockPreviewPrefsIn) -> dict:
-    """保存个股详情的日 K 首屏根数。"""
+    """保存个股详情默认配置（日 K 首屏根数与周期配置）。"""
     from app.services import preferences
 
-    updates = req.model_dump()
-    preferences.save(updates)
+    updates: dict = {}
+    if req.stock_preview_daily_bars is not None:
+        updates["stock_preview_daily_bars"] = req.stock_preview_daily_bars
+    with preferences.mutation():
+        if req.stock_preview_periods is not None:
+            periods = req.stock_preview_periods
+            if periods and periods.keys() <= preferences.STOCK_PREVIEW_SIDE_PANEL_FIELDS:
+                periods = {**preferences.get_stock_preview_periods(), **periods}
+            try:
+                updates["stock_preview_periods"] = preferences.validate_stock_preview_periods(periods)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not updates:
+            raise HTTPException(status_code=422, detail="至少需要提供一项个股详情配置")
+        preferences.save(updates)
     return updates
 
 
@@ -1437,6 +1475,19 @@ def update_pipeline_regime_enabled(req: PipelineRegimeEnabledIn) -> dict:
     return {"pipeline_regime_enabled": preferences.get_pipeline_regime_enabled()}
 
 
+class IndexIntradayEqualWeightIn(BaseModel):
+    """是否开启侧栏指数分时等权黄线计算。"""
+    index_intraday_equal_weight_enabled: bool
+
+
+@router.put("/preferences/index-intraday-equal-weight")
+def update_index_intraday_equal_weight(req: IndexIntradayEqualWeightIn) -> dict:
+    """更新侧栏指数分时等权黄线计算开关。"""
+    from app.services import preferences
+    preferences.save({"index_intraday_equal_weight_enabled": bool(req.index_intraday_equal_weight_enabled)})
+    return {"index_intraday_equal_weight_enabled": preferences.get_index_intraday_equal_weight_enabled()}
+
+
 class RegimeBatchParamsIn(BaseModel):
     """regime 全量回填分批参数(控制内存峰值)。"""
     batch_days: int | None = None
@@ -1540,8 +1591,40 @@ class QuoteIntervalIn(BaseModel):
     interval: float
 
 
+class AuctionStrategyWindowIn(BaseModel):
+    """竞价策略评估窗口。字段均可选, 只更新传入项。"""
+    enabled: bool | None = None
+    start: str | None = Field(None, pattern=r"^\d{2}:\d{2}(:\d{2})?$")
+    end: str | None = Field(None, pattern=r"^\d{2}:\d{2}(:\d{2})?$")
+
+
 class SystemNotifyPrefsIn(BaseModel):
     enabled: bool
+
+
+class PaperWebhookPrefsIn(BaseModel):
+    enabled: bool
+    channels: list[str] | None = None
+
+
+@router.put("/preferences/paper-webhook")
+def update_paper_webhook(req: PaperWebhookPrefsIn) -> dict:
+    """模拟盘成交推送开关与渠道多选 — 只影响模拟盘成交的 Webhook, 不动监控规则与竞价推送。
+
+    兼容老调用方只传 {"enabled": bool}; 传入 channels 时同步保存多选渠道 (支持多个飞书)。
+    """
+    from app.services import preferences
+
+    saved = preferences.set_paper_webhook_enabled(req.enabled)
+    saved_channels = (
+        preferences.set_paper_webhook_channels(req.channels)
+        if req.channels is not None
+        else preferences.get_paper_webhook_channels()
+    )
+    return {
+        "paper_webhook_enabled": saved,
+        "paper_webhook_channels": saved_channels,
+    }
 
 
 @router.put("/preferences/system-notify")
@@ -1561,9 +1644,20 @@ class FeishuWebhookPrefsIn(BaseModel):
     secret: str = ""
 
 
+class FeishuWebhookItemIn(BaseModel):
+    id: str = ""
+    name: str = ""
+    url: str = ""
+    secret: str = ""
+
+
+class FeishuWebhooksPrefsIn(BaseModel):
+    items: list[FeishuWebhookItemIn]
+
+
 @router.put("/preferences/feishu-webhook")
 def update_feishu_webhook(req: FeishuWebhookPrefsIn) -> dict:
-    """飞书 Webhook 地址 + 签名密钥 — 全局一处配置, 所有启用推送的监控规则共用。
+    """默认飞书 Webhook 地址 + 签名密钥 (兼容旧接口, 对应 id='feishu' 通道)。
 
     - url: 传入空串表示清空配置; 非空则需为合法的飞书自定义机器人地址。
     - secret: 机器人启用了「签名校验」时填密钥, 留空表示不验签。
@@ -1579,7 +1673,46 @@ def update_feishu_webhook(req: FeishuWebhookPrefsIn) -> dict:
         )
     saved_url = preferences.set_feishu_webhook_url(url)
     saved_secret = preferences.set_feishu_webhook_secret((req.secret or "").strip())
-    return {"feishu_webhook_url": saved_url, "feishu_webhook_secret": saved_secret}
+    return {
+        "feishu_webhook_url": saved_url,
+        "feishu_webhook_secret": saved_secret,
+        "feishu_webhooks": preferences.get_feishu_webhooks(),
+    }
+
+
+@router.put("/preferences/feishu-webhooks")
+def update_feishu_webhooks(req: FeishuWebhooksPrefsIn) -> dict:
+    """保存全部飞书 Webhook 通道列表 (支持多个飞书群, 每条可独立改名/配密钥)。"""
+    from app.services import preferences, webhook_adapter
+
+    raw_items: list[dict] = []
+    for idx, item in enumerate(req.items):
+        url = (item.url or "").strip()
+        if url and not webhook_adapter.is_valid_feishu_url(url):
+            label = (item.name or "").strip() or f"第 {idx + 1} 个飞书"
+            raise HTTPException(
+                status_code=400,
+                detail=f"「{label}」Webhook 地址非法, 需为飞书自定义机器人地址 "
+                       "(https://open.feishu.cn/open-apis/bot/v2/hook/...)",
+            )
+        raw_items.append({
+            "id": (item.id or "").strip(),
+            "name": (item.name or "").strip(),
+            "url": url,
+            "secret": (item.secret or "").strip(),
+        })
+    try:
+        saved = preferences.set_feishu_webhooks(raw_items)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "feishu_webhooks": saved,
+        "feishu_webhook_url": preferences.get_feishu_webhook_url(),
+        "feishu_webhook_secret": preferences.get_feishu_webhook_secret(),
+        "webhook_default_channels": preferences.get_webhook_default_channels(),
+        "review_push_channels": preferences.get_review_push_channels(),
+        "paper_webhook_channels": preferences.get_paper_webhook_channels(),
+    }
 
 
 class WecomWebhookPrefsIn(BaseModel):
@@ -1687,7 +1820,16 @@ def update_email_smtp(req: EmailSmtpPrefsIn) -> dict:
 
 
 class WebhookTestIn(BaseModel):
-    channel: Literal["feishu", "wecom", "custom", "email"]
+    channel: str
+
+    @field_validator("channel")
+    @classmethod
+    def _validate_channel(cls, value: str) -> str:
+        from app.services import preferences
+
+        if not preferences.is_valid_push_channel(value):
+            raise ValueError(f"unsupported webhook channel: {value}")
+        return value
 
 
 @router.post("/preferences/webhook-test")
@@ -1700,18 +1842,23 @@ def test_webhook(req: WebhookTestIn) -> dict:
     """
     from app.services import preferences, webhook_adapter
 
-    title = "TickFlow Stock Panel 推送测试"
+    title = "Tick Stock Panel 推送测试"
     body = "如果你看到这条消息，说明推送配置正确 🎉"
 
-    if req.channel == "feishu":
-        url = preferences.get_feishu_webhook_url()
+    if preferences.is_feishu_channel(req.channel):
+        target = preferences.get_feishu_webhook(req.channel)
+        if target is None:
+            return {"ok": False, "detail": "未找到该飞书通道，请先保存配置"}
+        url = target.get("url", "")
         if not url:
-            return {"ok": False, "detail": "尚未配置飞书 Webhook，请先保存"}
+            return {"ok": False, "detail": f"尚未配置「{target.get('name') or '飞书'}」Webhook，请先保存"}
         if not webhook_adapter.is_valid_feishu_url(url):
-            return {"ok": False, "detail": "已保存的飞书 Webhook 地址非法，请重新保存"}
-        secret = preferences.get_feishu_webhook_secret()
+            return {"ok": False, "detail": f"已保存的「{target.get('name') or '飞书'}」Webhook 地址非法，请重新保存"}
+        secret = target.get("secret", "")
+        target_name = target.get("name", "")
+        test_body = body if target_name in ("", "飞书") else f"通道：{target_name}\n{body}"
         # 诊断用途单次尝试: 失败即返回, 不等生产退避重试 (~17s)
-        ok = webhook_adapter.send_feishu(url, title, body, secret, max_attempts=1)
+        ok = webhook_adapter.send_feishu(url, title, test_body, secret, max_attempts=1)
     elif req.channel == "wecom":
         url = preferences.get_wecom_webhook_url()
         if not url:
@@ -1874,6 +2021,33 @@ def get_quote_interval(request: Request) -> dict:
         "min_interval": qs.get_min_interval(),
         "max_interval": qs.MAX_INTERVAL,
     }
+
+
+@router.get("/preferences/auction-strategy-window")
+def get_auction_strategy_window_pref() -> dict:
+    """竞价策略评估窗口 (盘前只跑 type=strategy 规则的时段)。
+
+    默认 09:25:30~09:30:00。窗口必须晚于数据源定型时刻, 早于开盘, 才能让竞价
+    策略在开盘前出结果并推送。
+    """
+    from app.services import preferences
+
+    enabled, start, end = preferences.get_auction_strategy_window()
+    return {
+        "enabled": enabled, "start": start, "end": end,
+        "default_start": "09:25:30", "default_end": "09:30:00",
+    }
+
+
+@router.put("/preferences/auction-strategy-window")
+def update_auction_strategy_window_pref(req: AuctionStrategyWindowIn) -> dict:
+    """更新竞价策略评估窗口。字段可选, 只改传入项; 非法时刻归一为默认值。"""
+    from app.services import preferences
+
+    enabled, start, end = preferences.set_auction_strategy_window(
+        enabled=req.enabled, start=req.start, end=req.end,
+    )
+    return {"enabled": enabled, "start": start, "end": end}
 
 
 class TestEndpointIn(BaseModel):
@@ -2202,7 +2376,7 @@ def update_limit_ladder_monitor(req: LimitLadderMonitorIn, request: Request) -> 
 @router.post("/preferences/limit-ladder-monitor/run")
 def run_limit_ladder_fix(request: Request) -> dict:
     """立即手动修正一次真假板(拉取五档盘口 + 更新缓存)。需 Pro+。"""
-    from app.tickflow.capabilities import Cap
+    from app.data_providers.capability_set import Cap
     capset = request.app.state.capabilities
     capset.require(Cap.DEPTH5_BATCH)  # 无能力抛 CapabilityDenied(403)
 
@@ -2224,7 +2398,7 @@ class DepthPollingIntervalIn(BaseModel):
 @router.put("/preferences/depth-polling-interval")
 def update_depth_polling_interval(req: DepthPollingIntervalIn, request: Request) -> dict:
     """保存五档盘口盘中轮询间隔(秒)。需 Pro+。"""
-    from app.tickflow.capabilities import Cap
+    from app.data_providers.capability_set import Cap
     request.app.state.capabilities.require(Cap.DEPTH5_BATCH)
 
     from app.services import preferences
@@ -2240,7 +2414,7 @@ class DepthFinalizeTimeIn(BaseModel):
 @router.put("/preferences/depth-finalize-time")
 def update_depth_finalize_time(req: DepthFinalizeTimeIn, request: Request) -> dict:
     """保存盘后 sealed 定版时间(范围15:01~18:00)并立即 reschedule。需 Pro+。"""
-    from app.tickflow.capabilities import Cap
+    from app.data_providers.capability_set import Cap
     request.app.state.capabilities.require(Cap.DEPTH5_BATCH)
 
     from app.services import preferences
@@ -2369,28 +2543,31 @@ def update_market_recap_prompt(req: MarketRecapPromptIn) -> dict:
 class ApiTokenCreateIn(BaseModel):
     name: str
     scopes: list[str]
+    local_mcp: bool = False
 
 
-@router.get("/api-tokens")
+@router.get("/api-tokens", dependencies=_MANAGE)
 def api_tokens_list(request: Request) -> dict:
     from app.services import api_tokens as svc
 
     return {"tokens": svc.list_tokens(request.app.state.repo.store.data_dir)}
 
 
-@router.post("/api-tokens")
+@router.post("/api-tokens", dependencies=_MANAGE)
 def api_tokens_create(body: ApiTokenCreateIn, request: Request) -> dict:
     """创建 Token — 明文只在本次响应出现一次, 前端弹窗提示立即保存。"""
     from app.services import api_tokens as svc
 
     try:
-        record, plaintext = svc.create_token(request.app.state.repo.store.data_dir, body.name, body.scopes)
+        record, plaintext = svc.create_token(
+            request.app.state.repo.store.data_dir, body.name, body.scopes, local_mcp=body.local_mcp,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     return {"token": record, "plaintext": plaintext}
 
 
-@router.delete("/api-tokens/{token_id}")
+@router.delete("/api-tokens/{token_id}", dependencies=_MANAGE)
 def api_tokens_revoke(token_id: str, request: Request) -> dict:
     from app.services import api_tokens as svc
 

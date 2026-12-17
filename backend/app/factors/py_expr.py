@@ -24,7 +24,17 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 
 import polars as pl
+from tivelo_backtest.research.py_expr import (
+    _Ctx as _Ctx,
+)
+from tivelo_backtest.research.py_expr import (
+    date_ordered_expression,
+    history_partition,
+    temporal_error,
+    window_warmup,
+)
 
+from app.backtest.shared_research import HAS_SHARED_RESEARCH
 from app.factors.dsl import DslError
 
 logger = logging.getLogger(__name__)
@@ -45,11 +55,6 @@ _FORBIDDEN_ATTRS = frozenset({
 })
 _FORBIDDEN_PL_PREFIXES = ("read_", "scan_")
 _ROOT_NAMES = frozenset({"ctx", "pl"})
-# 窗口调用 → warmup 推断 (span=2/alpha-1 由 alpha 折算)
-_WINDOW_METHODS = frozenset({
-    "rolling_min", "rolling_max", "rolling_mean", "rolling_sum",
-    "rolling_std", "rolling_var", "rolling_median", "rolling_quantile", "rolling_skew",
-})
 
 
 @dataclass(frozen=True)
@@ -63,6 +68,7 @@ class CompiledPyExpr:
     input_windows: tuple[tuple[str, int], ...] = ()
     cross_sectional: bool = False
     formula_text: str = ""
+    history_partition: str | None = None
 
     def frame_transform(self, frame: pl.DataFrame) -> pl.DataFrame | None:
         """与 DSL CompiledFormula.frame_transform 同形: 缺依赖返回 None (跳过),
@@ -73,89 +79,51 @@ class CompiledPyExpr:
             return None
         from app.factors.dsl import FACTOR_COLUMN
 
-        return frame.with_columns(self.expr.alias(FACTOR_COLUMN))
+        expr = date_ordered_expression(self.expr, frame, self.history_partition)
+        return frame.with_columns(expr.alias(FACTOR_COLUMN))
 
 
-class _Ctx:
-    """ctx.col 构造期登记引用列 (依赖提取的单一事实来源)。"""
+if HAS_SHARED_RESEARCH:
+    from tivelo_backtest.research.py_expr import _validate_grammar as _check_syntax
 
-    def __init__(self) -> None:
-        self.columns: set[str] = set()
-
-    def col(self, name: str) -> pl.Expr:
-        if not isinstance(name, str) or not name:
-            raise ValueError(f"ctx.col 的列名必须是非空字符串: {name!r}")
-        self.columns.add(name)
-        return pl.col(name)
-
-
-def _window_warmup(tree: ast.Module) -> int:
-    """窗口调用常量的保守求和 (rolling 的 N + ewm 的 span/alpha 折算)。"""
-    total = 0
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        name = func.attr if isinstance(func, ast.Attribute) else ""
-        span: float | None = None
-        if name in _WINDOW_METHODS:
-            if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, (int, float)):
-                span = float(node.args[0].value)
-            for kw in node.keywords:
-                if kw.arg == "window_size" and isinstance(kw.value, ast.Constant):
-                    span = float(kw.value.value)
-        elif name in {"shift", "diff", "pct_change"}:
-            lag = next((kw.value for kw in node.keywords if kw.arg == "n"), None)
-            if lag is None:
-                lag = node.args[0] if node.args else ast.Constant(1)
-            if isinstance(lag, ast.Constant) and isinstance(lag.value, int) and lag.value > 0:
-                span = lag.value
-        elif name == "ewm_mean":
-            for kw in node.keywords:
-                if kw.arg == "span" and isinstance(kw.value, ast.Constant):
-                    span = float(kw.value.value)
-                elif kw.arg == "alpha" and isinstance(kw.value, ast.Constant):
-                    alpha = float(kw.value.value)
-                    span = 2.0 / alpha - 1.0 if 0 < alpha <= 1 else None
-        if span is not None:
-            total += max(int(span), 1)
-    return total
-
-
-def _validate_grammar(tree: ast.Module) -> list[DslError]:
-    errors: list[DslError] = []
-    if len(tree.body) == 0:
-        return [DslError("E201", "表达式为空")]
-    if len(tree.body) > _MAX_STATEMENTS:
-        return [DslError("E202", f"语句数超限 (>{_MAX_STATEMENTS})")]
-    assigned: set[str] = set()
-    for stmt in tree.body:
-        if isinstance(stmt, ast.Assign):
-            for target in stmt.targets:
-                if not isinstance(target, ast.Name) or not target.id.isidentifier() or target.id.startswith("_"):
-                    errors.append(DslError("E203", "赋值目标必须是简单变量名 (非下划线开头)"))
-                else:
-                    assigned.add(target.id)
-        elif not isinstance(stmt, ast.Expr):
-            errors.append(DslError("E204", f"只允许赋值与表达式语句, 不允许: {type(stmt).__name__}"))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute):
-            if node.attr.startswith("_"):
-                errors.append(DslError("E205", f"禁止访问下划线属性: {node.attr}"))
-            elif node.attr in _FORBIDDEN_ATTRS:
-                errors.append(DslError("E206", f"禁止调用会执行任意回调的方法: {node.attr}"))
-            elif isinstance(node.value, ast.Name) and node.value.id == "pl" and node.attr.startswith(_FORBIDDEN_PL_PREFIXES):
-                errors.append(DslError("E207", f"禁止 IO 类调用: pl.{node.attr}"))
-        elif isinstance(node, ast.Name):
-            if node.id not in assigned and node.id not in _ROOT_NAMES and node.id not in ("True", "False", "None"):
-                errors.append(DslError("E208", f"未定义的名字 (只允许 ctx/pl 与已赋值变量): {node.id}"))
-        elif isinstance(node, ast.Lambda | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
-                        | ast.Import | ast.ImportFrom | ast.For | ast.While | ast.With | ast.Try
-                        | ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp | ast.Yield | ast.YieldFrom):
-            errors.append(DslError("E209", f"不允许的语法: {type(node).__name__}"))
-        elif not isinstance(node, (*_ALLOWED_EXPR_NODES, ast.Load, ast.Store, ast.operator, ast.unaryop, ast.boolop, ast.cmpop, ast.mod, ast.expr_context, ast.keyword)):
-            errors.append(DslError("E210", f"不允许的表达式节点: {type(node).__name__}"))
-    return errors
+    def _validate_grammar(tree: ast.Module) -> list[DslError]:
+        # The host owns all restrictions, including the expression and I/O allowlists.
+        return _check_syntax(tree, max_statements=_MAX_STATEMENTS, allowed_expr_nodes=_ALLOWED_EXPR_NODES, forbidden_attrs=_FORBIDDEN_ATTRS, forbidden_pl_prefixes=_FORBIDDEN_PL_PREFIXES, root_names=_ROOT_NAMES)
+else:
+    def _validate_grammar(tree: ast.Module) -> list[DslError]:
+        errors: list[DslError] = []
+        if len(tree.body) == 0:
+            return [DslError("E201", "表达式为空")]
+        if len(tree.body) > _MAX_STATEMENTS:
+            return [DslError("E202", f"语句数超限 (>{_MAX_STATEMENTS})")]
+        assigned: set[str] = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if not isinstance(target, ast.Name) or not target.id.isidentifier() or target.id.startswith("_"):
+                        errors.append(DslError("E203", "赋值目标必须是简单变量名 (非下划线开头)"))
+                    else:
+                        assigned.add(target.id)
+            elif not isinstance(stmt, ast.Expr):
+                errors.append(DslError("E204", f"只允许赋值与表达式语句, 不允许: {type(stmt).__name__}"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute):
+                if node.attr.startswith("_"):
+                    errors.append(DslError("E205", f"禁止访问下划线属性: {node.attr}"))
+                elif node.attr in _FORBIDDEN_ATTRS:
+                    errors.append(DslError("E206", f"禁止调用会执行任意回调的方法: {node.attr}"))
+                elif isinstance(node.value, ast.Name) and node.value.id == "pl" and node.attr.startswith(_FORBIDDEN_PL_PREFIXES):
+                    errors.append(DslError("E207", f"禁止 IO 类调用: pl.{node.attr}"))
+            elif isinstance(node, ast.Name):
+                if node.id not in assigned and node.id not in _ROOT_NAMES and node.id not in ("True", "False", "None"):
+                    errors.append(DslError("E208", f"未定义的名字 (只允许 ctx/pl 与已赋值变量): {node.id}"))
+            elif isinstance(node, ast.Lambda | ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
+                            | ast.Import | ast.ImportFrom | ast.For | ast.While | ast.With | ast.Try
+                            | ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp | ast.Yield | ast.YieldFrom):
+                errors.append(DslError("E209", f"不允许的语法: {type(node).__name__}"))
+            elif not isinstance(node, (*_ALLOWED_EXPR_NODES, ast.Load, ast.Store, ast.operator, ast.unaryop, ast.boolop, ast.cmpop, ast.mod, ast.expr_context, ast.keyword)):
+                errors.append(DslError("E210", f"不允许的表达式节点: {type(node).__name__}"))
+        return errors
 
 
 def compile_python_expression(source: str) -> CompiledPyExpr:
@@ -170,6 +138,8 @@ def compile_python_expression(source: str) -> CompiledPyExpr:
         return CompiledPyExpr(ok=False, errors=[DslError("E201", f"语法错误: {e.msg}")], formula_text=source)
 
     errors = _validate_grammar(tree)
+    if not errors and (message := temporal_error(tree)):
+        errors.append(DslError("E215", message))
     if errors:
         return CompiledPyExpr(ok=False, errors=errors, formula_text=source)
 
@@ -190,7 +160,7 @@ def compile_python_expression(source: str) -> CompiledPyExpr:
     padded = f"{textwrap.dedent(source)}\n__t2_result__ = {ast.unparse(result_node)}"
     try:
         exec(compile(padded, "<t2-factor>", "exec"), namespace)  # 文法白名单已过 + 空 builtins
-    except Exception as e:  # noqa: BLE001 — 用户表达式求值失败统一转为编译错误
+    except Exception as e:  # noqa: BLE001 — 将用户表达式错误返回给调用方
         return CompiledPyExpr(ok=False, errors=[DslError("E212", f"求值失败: {type(e).__name__}: {e}")], formula_text=source)
     result = namespace.get("__t2_result__")
     if not isinstance(result, pl.Expr):
@@ -202,7 +172,7 @@ def compile_python_expression(source: str) -> CompiledPyExpr:
     from app.factors.registry import factor_warmup_bars, get_factor
 
     referenced = frozenset(c for c in ctx.columns if get_factor(c) is not None)
-    bars = _window_warmup(tree)
+    bars = window_warmup(tree)
     return CompiledPyExpr(
         ok=True,
         expr=result,
@@ -211,6 +181,7 @@ def compile_python_expression(source: str) -> CompiledPyExpr:
         warmup_bars=factor_warmup_bars(ctx.columns) + bars,
         input_windows=tuple((name, bars) for name in sorted(ctx.columns)),
         formula_text=source,
+        history_partition=history_partition(tree),
     )
 
 

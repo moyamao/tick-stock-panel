@@ -556,7 +556,7 @@ export function Layout() {
   // 数据同步状态轮询: 有活跃 job 时「数据」菜单项显示转圈。
   // 标签页隐藏时 TanStack 默认暂停轮询 — 转圈提示只在页面可见时有意义, 不再强制后台轮询
   const { data: pipelineJobs } = useQuery({
-    queryKey: QK.pipelineJobs,
+    queryKey: QK.pipelineJobsList(1),
     queryFn: () => api.pipelineJobs(1),
     refetchInterval: (query) => (query.state.data?.active_id ? 2000 : 15000),
   })
@@ -587,7 +587,7 @@ export function Layout() {
     refreshedMinuteJob.current = latestDataJob.id
     // 复用常驻的任务轮询, 离开数据页后补拉结束也会刷新; 取消/失败可能已写入部分数据。
     // 清掉列表增量游标，让下一次查询也能读回上次末根之前补入的早盘。
-    qc.resetQueries({ queryKey: QK.minuteBatch(), exact: true })
+    qc.resetQueries({ queryKey: QK.minuteBatch() })
     qc.invalidateQueries({ predicate: q => q.queryKey[0] !== QK.minuteBatch()[0] && MINUTE_DATA_QUERY_PREFIXES.has(String(q.queryKey[0])) })
     qc.invalidateQueries({ queryKey: QK.dataStatus })
   }, [latestDataJob?.id, latestDataJob?.status, qc])
@@ -613,6 +613,15 @@ export function Layout() {
     enabled: sidebarIndexes.length > 0,
     placeholderData: (prev) => prev,
   })
+  const hasMinuteCap = Boolean(matrix?.capabilities?.find(c => c.id === 'minute')?.usable)
+  const sidebarIndexItems = useMemo(() => {
+    const bySymbol = new Map((sidebarIndexQuotes?.rows ?? []).map(q => [q.symbol, q]))
+    return sidebarIndexes.map(item => ({
+      symbol: item.symbol,
+      name: item.name,
+      quote: bySymbol.get(item.symbol) ?? null,
+    }))
+  }, [sidebarIndexes, sidebarIndexQuotes?.rows])
 
   // SSE: 行情更新时自动刷新相关 queries + 告警通知
   useQuoteStream(realtimeEnabled, prefs?.sse_refresh_pages)
@@ -786,6 +795,7 @@ export function Layout() {
                 {!itemRail && (
                   <>
                     <span className="tsp-nav-label">{label}</span>
+                    {to === '/monitor' && <MonitorBadge active={isActive} />}
                     {arch === 'ext' && <span className="tsp-nav-tag tsp-sidebar-note font-mono" aria-hidden="true">EXT</span>}
                     {badge && <span className="tsp-nav-tag tsp-sidebar-warning">{badge}</span>}
                     {to === '/data' && isDataSyncing && (
@@ -794,7 +804,6 @@ export function Layout() {
                     {to === '/data' && !isDataSyncing && dataSyncJustDone && (
                       <CheckCircle2 className="tsp-sidebar-success h-3.5 w-3.5 shrink-0" aria-label="同步完成" />
                     )}
-                    {to === '/monitor' && <MonitorBadge active={isActive} />}
                   </>
                 )}
               </>
@@ -1059,7 +1068,18 @@ export function Layout() {
                   </div>
                 )}
               {!isWatchlistMode && (!realtimeUnavailable || !!realtimeProviderName) && (
-                <SidebarIndexQuotes rows={sidebarIndexQuotes?.rows} items={sidebarIndexes} />
+                <ExtensionSlot
+                  name="layout.market.extra"
+                  context={{
+                    indexes: sidebarIndexItems,
+                    quoteMode,
+                    realtimeEnabled,
+                    isTrading,
+                    hasMinuteCap,
+                  }}
+                  fallback={<SidebarIndexQuotes rows={sidebarIndexQuotes?.rows} items={sidebarIndexes} />}
+                  compact
+                />
               )}
             </section>
           )}

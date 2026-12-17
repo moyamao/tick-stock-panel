@@ -21,13 +21,14 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from app.config import settings
+from app.data_providers.capability_set import Cap, CapabilitySet
 from app.indicators.pipeline import filter_halt_days, run_pipeline
-from app.market_time import cn_today
+from app.market_time import CN_TZ, cn_now, cn_today
+from app.parquet import parquet_glob
+from app.repository import KlineRepository
 from app.services import index_sync, instrument_sync, kline_sync
 from app.services import preferences as _prefs
-from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.pools import get_pool
-from app.tickflow.repository import KlineRepository
 
 logger = logging.getLogger(__name__)
 
@@ -55,15 +56,15 @@ def _prune_partial_enriched_partitions(daily_dir: Path, enriched_dir: Path) -> l
             expected: set[str] = set()
             # 每次只读单文件的停牌判定列, 不加载全历史或指标宽表。
             for path in daily_part.glob("*.parquet"):
-                schema = pl.read_parquet_schema(path)
+                schema = pl.scan_parquet(path, glob=False).collect_schema()
                 if not {"symbol", "open", "high"}.issubset(schema):
                     raise ValueError("daily 缺少 symbol/open/high, 无法判断有效标的覆盖")
                 columns = [c for c in ("symbol", "open", "high", "volume", "amount") if c in schema]
-                daily = pl.read_parquet(path, columns=columns)
+                daily = pl.read_parquet(path, glob=False, columns=columns)
                 expected.update(filter_halt_days(daily)["symbol"].drop_nulls().to_list())
             actual: set[str] = set()
             for path in part.glob("*.parquet"):
-                actual.update(pl.read_parquet(path, columns=["symbol"])["symbol"].drop_nulls().to_list())
+                actual.update(pl.read_parquet(path, glob=False, columns=["symbol"])["symbol"].drop_nulls().to_list())
         except Exception as e:
             logger.warning("enriched 覆盖检查跳过 %s, 保留分区: %s", part.name, e)
             continue
@@ -98,10 +99,10 @@ def _prune_stale_price_partitions(
     for ds in common:
         try:
             daily = pl.read_parquet(
-                daily_dir / f"date={ds}" / "*.parquet", columns=["symbol", "close"]
+                parquet_glob(daily_dir / f"date={ds}", "*.parquet"), columns=["symbol", "close"]
             )
             enr = pl.read_parquet(
-                enriched_dir / f"date={ds}" / "*.parquet", columns=["symbol", "raw_close"]
+                parquet_glob(enriched_dir / f"date={ds}", "*.parquet"), columns=["symbol", "raw_close"]
             )
         except Exception:
             continue  # 列缺失/不可读 → 交给既有完整性检查兜底
@@ -153,7 +154,7 @@ def _resolve_universe(capset: CapabilitySet, repo=None) -> list[str]:
     inst_path = Path(settings.data_dir) / "instruments" / "instruments.parquet"
     if inst_path.exists():
         try:
-            inst = pl.read_parquet(inst_path, columns=["symbol"])
+            inst = pl.read_parquet(inst_path, glob=False, columns=["symbol"])
             base.update(inst["symbol"].to_list())
         except Exception as e:  # noqa: BLE001
             logger.warning("instruments 维表读取失败, 标的池仅剩自选: %s", e)
@@ -612,27 +613,6 @@ def run_now(
                 etf_inst = repo.get_etf_instruments()
                 if not etf_inst.is_empty() and "symbol" in etf_inst.columns:
                     etf_symbols = sorted(set(etf_inst["symbol"].to_list()))
-                if etf_symbols and capset.has(Cap.ADJ_FACTOR):
-                    try:
-                        emit("sync_index", 88, "同步 ETF 除权因子…")
-                        from datetime import datetime, timedelta
-                        adj_end = datetime.now()
-                        adj_path = repo.store.data_dir / "adj_factor_etf" / "all.parquet"
-                        # 首次无文件时与 ETF 日K 默认一年窗口对齐, 不要只拉 30 天。
-                        history_start = adj_end - timedelta(days=365)
-                        adj_start = index_sync.etf_adj_factor_window_start(adj_path, history_start)
-                        _, affected_etfs = index_sync.sync_etf_adj_factor(
-                            etf_symbols,
-                            repo,
-                            capset,
-                            start_time=adj_start,
-                            end_time=adj_end,
-                        )
-                        etf_adj_symbols = len(affected_etfs)
-                        emit("sync_index", 88, f"ETF 除权因子完成,{etf_adj_symbols} 只")
-                    except Exception as e:  # noqa: BLE001
-                        logger.warning("ETF adj_factor skipped: %s", e)
-                        stage_errors.append(f"ETF adj_factor: {e}")
                 etf_dir = repo.store.data_dir / "kline_etf_enriched"
                 etf_dates = sorted(
                     d.name[5:] for d in etf_dir.glob("date=*")
@@ -649,6 +629,20 @@ def run_now(
                 # 同指数: 完整性修复时把 ETF 起点提前到最早坏日
                 if etf_stale_day is not None and etf_start > etf_stale_day:
                     etf_start = etf_stale_day
+                etf_start_time = _dt.combine(etf_start, _dt.min.time(), CN_TZ)
+                affected_etfs: list[str] = []
+                if etf_symbols and can_sync_adj:
+                    def _etf_adj_chunk(cur: int, tot: int) -> None:
+                        emit("sync_index", 88, f"ETF 除权因子批次 {cur}/{tot}", skip_log=cur < tot)
+
+                    emit("sync_index", 88, "同步 ETF 除权因子…")
+                    _, affected_etfs = index_sync.sync_etf_adj_factor(
+                        etf_symbols, repo, capset, start_time=etf_start_time, end_time=cn_now(),
+                        on_chunk_done=_etf_adj_chunk,
+                    )
+                    etf_adj_symbols = len(affected_etfs)
+                    _invalidate("storage")
+                    emit("sync_index", 88, f"ETF 除权因子完成,{etf_adj_symbols} 只")
 
                 def _etf_chunk(cur: int, tot: int) -> None:
                     emit("sync_index", 88, f"ETF 日K批次 {cur}/{tot}",
@@ -657,13 +651,15 @@ def run_now(
                 written_etf_daily = index_sync.sync_and_persist_etf_daily(
                     repo,
                     capset,
-                    start_date=_dt.combine(etf_start, _dt.min.time()),
-                    end_date=_dt.combine(today, _dt.min.time()),
+                    start_date=etf_start_time,
+                    end_date=_dt.combine(today, _dt.min.time(), CN_TZ),
                     on_chunk_done=_etf_chunk,
+                    affected_symbols=affected_etfs,
                 )
                 emit("sync_index", 88, f"ETF 日K完成,{written_etf_daily} 行")
                 _invalidate("etf_instruments")
                 _invalidate("etf_daily")
+                _invalidate("etf_enriched")
 
             repo.refresh_index_views()
             emit(
@@ -877,7 +873,7 @@ def run_adj_factor_sync(
     """独立同步除权因子(数据页单独按钮)。
 
     与盘后管道 Step 1.5 的差异: 管道只拉日K范围或 15 天兜底窗口;
-    这里 start_time=None 拉**全历史** —— 用于切换数据源后的因子修复、
+    这里按本地日K起点拉取个股及已启用的 ETF 历史 —— 用于切换数据源后的因子修复、
     以及事件明细列扩表后的存量回填 (明细回填不改变 ex_factor,
     sync_adj_factor 的变化判定不会因此触发 enriched 重算)。
 
@@ -900,7 +896,11 @@ def run_adj_factor_sync(
 
     emit("resolve_universe", 5, "解析标的池…")
     universe = _resolve_universe(capset, repo)
-    emit("resolve_universe", 10, f"标的池规模:{len(universe)} 只")
+    etfs: set[str] = set()
+    if _prefs.get_pipeline_pull_etf() and any((repo.store.data_dir / "kline_etf_daily").glob("date=*")):
+        etfs = repo.get_etf_symbol_set()
+        universe = [symbol for symbol in universe if symbol not in etfs]
+    emit("resolve_universe", 10, f"标的池规模:{len(universe) + len(etfs)} 只")
 
     def _adj_chunk_progress(cur: int, tot: int) -> None:
         emit("sync_adj", 10 + int(55 * cur / tot),
@@ -947,9 +947,28 @@ def run_adj_factor_sync(
     elif affected:
         logger.info("standalone adj sync: enriched 未构建, 跳过局部重算 (交由盘后管道全量计算)")
 
+    if etfs:
+        def _etf_progress(cur: int, tot: int) -> None:
+            emit("sync_adj", 96, f"ETF 除权因子批次 {cur}/{tot}", skip_log=cur < tot)
+
+        emit("sync_adj", 96, f"同步 {len(etfs)} 只 ETF 历史除权因子…")
+        added, changed = index_sync.sync_etf_adj_factor(
+            sorted(etfs), repo, capset, end_time=cn_now(), on_chunk_done=_etf_progress,
+        )
+        written_adj += added
+        _refresh_single_view(repo, "adj_factor_etf")
+        _invalidate("storage")
+        if changed:
+            def _etf_recompute(cur: int, tot: int) -> None:
+                emit("compute_enriched", 98, f"ETF 前复权重算 {cur}/{tot}", skip_log=cur < tot)
+
+            affected.extend(changed)
+            index_sync.recompute_etf_history(repo, changed, _etf_recompute)
+            _invalidate("etf_enriched")
+
     emit("done", 100, "完成")
     return {
-        "universe_size": len(universe),
+        "universe_size": len(universe) + len(etfs),
         "adj_written": written_adj,
         "adj_factor_symbols": len(affected),
         "enriched_days": written_enriched,
@@ -981,21 +1000,21 @@ def _refresh_views(repo: KlineRepository) -> None:
 
 def _refresh_single_view(repo: KlineRepository, name: str) -> None:
     """刷新单个 DuckDB 视图。"""
-    d = repo.store.data_dir.as_posix()
+    d = repo.store.data_dir
     paths = {
-        "kline_daily": f"{d}/kline_daily/**/*.parquet",
-        "kline_enriched": f"{d}/kline_daily_enriched/**/*.parquet",
-        "kline_index_daily": f"{d}/kline_index_daily/**/*.parquet",
-        "kline_index_enriched": f"{d}/kline_index_enriched/**/*.parquet",
-        "kline_etf_daily": f"{d}/kline_etf_daily/**/*.parquet",
-        "kline_etf_enriched": f"{d}/kline_etf_enriched/**/*.parquet",
-        "kline_etf_minute": f"{d}/kline_etf_minute/**/*.parquet",
-        "kline_minute": f"{d}/kline_minute/**/*.parquet",
-        "adj_factor": f"{d}/adj_factor/**/*.parquet",
-        "adj_factor_etf": f"{d}/adj_factor_etf/**/*.parquet",
-        "instruments": f"{d}/instruments/**/*.parquet",
-        "instruments_index": f"{d}/instruments_index/**/*.parquet",
-        "instruments_etf": f"{d}/instruments_etf/**/*.parquet",
+        "kline_daily": parquet_glob(d / "kline_daily"),
+        "kline_enriched": parquet_glob(d / "kline_daily_enriched"),
+        "kline_index_daily": parquet_glob(d / "kline_index_daily"),
+        "kline_index_enriched": parquet_glob(d / "kline_index_enriched"),
+        "kline_etf_daily": parquet_glob(d / "kline_etf_daily"),
+        "kline_etf_enriched": parquet_glob(d / "kline_etf_enriched"),
+        "kline_etf_minute": parquet_glob(d / "kline_etf_minute"),
+        "kline_minute": parquet_glob(d / "kline_minute"),
+        "adj_factor": parquet_glob(d / "adj_factor"),
+        "adj_factor_etf": parquet_glob(d / "adj_factor_etf"),
+        "instruments": parquet_glob(d / "instruments"),
+        "instruments_index": parquet_glob(d / "instruments_index"),
+        "instruments_etf": parquet_glob(d / "instruments_etf"),
     }
     path = paths.get(name)
     if not path:
@@ -1010,8 +1029,8 @@ def _resolve_minute_symbols(capset: CapabilitySet, repo=None) -> list[str]:
 
 def _refresh_instruments_view(repo: KlineRepository) -> None:
     """单独刷新 instruments 视图。"""
-    d = repo.store.data_dir.as_posix()
-    repo.refresh_view("instruments", f"{d}/instruments/**/*.parquet")
+    d = repo.store.data_dir
+    repo.refresh_view("instruments", parquet_glob(d / "instruments"))
 
 
 def _push_phase_change_alert(data_dir) -> None:
@@ -1259,16 +1278,17 @@ def _maybe_push_review(content: str, meta: dict) -> None:
         subtitle = as_of + (f" · 情绪 {emotion}" if emotion else "")
 
         for ch in channels:
-            if ch == "feishu":
-                url = preferences.get_feishu_webhook_url()
+            if preferences.is_feishu_channel(ch):
+                target = preferences.get_feishu_webhook(ch)
+                url = (target or {}).get("url", "")
                 if not url:
-                    logger.info("review push(feishu) skipped: webhook not configured")
+                    logger.info("review push(%s) skipped: webhook not configured", ch)
                     continue
-                secret = preferences.get_feishu_webhook_secret()
+                secret = (target or {}).get("secret", "")
                 ok = webhook_adapter.send_feishu_card(
                     url, "每日复盘", subtitle, content, secret
                 )
-                logger.info("review push(feishu) %s", "sent" if ok else "failed")
+                logger.info("review push(%s) %s", ch, "sent" if ok else "failed")
             elif ch == "wecom":
                 url = preferences.get_wecom_webhook_url()
                 if not url:

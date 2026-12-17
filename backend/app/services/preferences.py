@@ -10,7 +10,9 @@ import hashlib
 import json
 import logging
 import re
+import secrets
 import threading
+from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -31,10 +33,14 @@ def _path() -> Path:
     return p
 
 
+_SAVE_LOCK = threading.RLock()
+
+
 def _invalidate_cache() -> None:
     global _cache, _cache_sig
-    _cache = None
-    _cache_sig = None
+    with _SAVE_LOCK:
+        _cache = None
+        _cache_sig = None
 
 
 def data_source_stamp() -> tuple:
@@ -45,7 +51,11 @@ def data_source_stamp() -> tuple:
     data.pop("last_fetch_ms", None)
     data.pop("chart_indicators", None)
     data.pop("stock_preview_daily_bars", None)
+    data.pop("stock_preview_periods", None)
     data.pop("stock_info_bar_layout", None)
+    data.pop("screener_result_columns", None)
+    data.pop("screener_column_profiles", None)
+    data.pop("index_intraday_equal_weight_enabled", None)
     result = [hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()]
     for name in ("secrets.json",):
         path = settings.data_dir / "user_data" / name
@@ -58,28 +68,30 @@ def data_source_stamp() -> tuple:
 
 
 def load() -> dict:
-    """读取 preferences.json (带 mtime 签名缓存)。返回深拷贝, 调用方可自由修改。"""
+    """读取 preferences.json (带 mtime 签名缓存)。返回深拷贝, 调用方可自由修改。
+
+    整段读盘纳入 _SAVE_LOCK: 既消除 _cache 读写 TOCTOU, 也防止 Windows 下并发
+    save() 的 os.replace 因读句柄未关闭触发 PermissionError (WinError 5/32)。
+    """
     global _cache, _cache_sig
-    p = _path()
-    try:
-        sig = (p.stat().st_mtime_ns, p.stat().st_size)
-    except OSError:
-        return {}
-    if _cache is not None and sig == _cache_sig:
-        return copy.deepcopy(_cache)
-    try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return {}
-    except Exception as e:
-        logger.warning("preferences.json malformed: %s", e)
-        return {}
-    _cache = data
-    _cache_sig = sig
-    return copy.deepcopy(_cache)
-
-
-_SAVE_LOCK = threading.RLock()
+    with _SAVE_LOCK:
+        p = _path()
+        try:
+            sig = (p.stat().st_mtime_ns, p.stat().st_size)
+        except OSError:
+            return {}
+        if _cache is not None and sig == _cache_sig:
+            return copy.deepcopy(_cache)
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except Exception as e:
+            logger.warning("preferences.json malformed: %s", e)
+            return {}
+        _cache = data
+        _cache_sig = sig
+        return copy.deepcopy(data)
 
 
 @contextmanager
@@ -107,6 +119,67 @@ def save(updates: dict) -> dict:
 
 def get_realtime_quotes_enabled() -> bool:
     return load().get("realtime_quotes_enabled", False)
+
+
+def get_index_intraday_equal_weight_enabled() -> bool:
+    """是否开启侧栏指数分时等权黄线计算 (默认 True)。"""
+    return bool(load().get("index_intraday_equal_weight_enabled", True))
+
+
+# ── 集合竞价策略评估窗口 ──────────────────────────────
+# 竞价策略要在开盘前出结果 (默认 9:26 左右), 才能在 9:30 前留出决策时间。
+# 窗口必须晚于数据源的定型时刻: 9:25 撮合后逐股结果还要刷新 30~45s, TSP-Hub
+# 的定型盘约 9:25:40~9:26:10 落盘, 本地增量拉取再等一个轮询周期。数据源行为
+# 会变 (2026-11 之前 9:24 就有数据, 之后要到 9:25), 故做成可配置而非写死。
+_AUCTION_WINDOW_DEFAULT_START = "09:25:30"
+_AUCTION_WINDOW_DEFAULT_END = "09:30:00"
+
+
+def _norm_clock(value, default: str) -> str:
+    """"HH:MM" / "HH:MM:SS" 归一为 "HH:MM:SS"; 非法值回退默认 (fail-safe)。"""
+    text = str(value or "").strip()
+    parts = text.split(":")
+    if len(parts) not in (2, 3):
+        return default
+    try:
+        hh, mm = int(parts[0]), int(parts[1])
+        ss = int(parts[2]) if len(parts) == 3 else 0
+    except ValueError:
+        return default
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        return default
+    return f"{hh:02d}:{mm:02d}:{ss:02d}"
+
+
+def get_auction_strategy_window() -> tuple[bool, str, str]:
+    """竞价策略评估窗口 (enabled, start, end)。默认 09:25:30~09:30:00 开启。
+
+    窗口内只评估 type=strategy 规则: 竞价策略读的是 9:25 撮合定型盘 (口径正确),
+    而价格/信号/板块类规则仍锁连续竞价时段, 避免用竞价指示价误触发。
+    """
+    data = load()
+    enabled = bool(data.get("auction_strategy_window_enabled", True))
+    start = _norm_clock(data.get("auction_strategy_window_start"), _AUCTION_WINDOW_DEFAULT_START)
+    end = _norm_clock(data.get("auction_strategy_window_end"), _AUCTION_WINDOW_DEFAULT_END)
+    return enabled, start, end
+
+
+def set_auction_strategy_window(
+    *, enabled: bool | None = None, start: str | None = None, end: str | None = None,
+) -> tuple[bool, str, str]:
+    """保存竞价策略评估窗口。只更新传入的字段, 其余保持原值。"""
+    updates: dict = {}
+    if enabled is not None:
+        updates["auction_strategy_window_enabled"] = bool(enabled)
+    if start is not None:
+        updates["auction_strategy_window_start"] = _norm_clock(
+            start, _AUCTION_WINDOW_DEFAULT_START)
+    if end is not None:
+        updates["auction_strategy_window_end"] = _norm_clock(
+            end, _AUCTION_WINDOW_DEFAULT_END)
+    if updates:
+        save(updates)
+    return get_auction_strategy_window()
 
 
 def get_watchlist_groups_in_nav() -> bool:
@@ -142,6 +215,136 @@ def valid_stock_preview_daily_bars(value: object) -> bool:
 def get_stock_preview_daily_bars() -> int:
     value = load().get("stock_preview_daily_bars")
     return value if valid_stock_preview_daily_bars(value) else 60
+
+
+BUILTIN_STOCK_PREVIEW_PERIOD_IDS = frozenset(
+    {"daily", "intraday", "weekly", "monthly", "quarterly", "yearly", "m1", "m5", "m15", "m30", "m60"}
+)
+_BUILTIN_MINUTE_MULTIPLIERS = frozenset({1, 5, 15, 30, 60})
+STOCK_PREVIEW_SIDE_INTRADAY_MODES = frozenset({"daily_only", "always", "off"})
+STOCK_PREVIEW_SIDE_PANEL_FIELDS = frozenset({"side_panel", "side_indicator_mode", "side_auto_pairs"})
+_SIDE_PANEL_EXTENSION = re.compile(r"extension:[a-z0-9]+(?:[._-][a-z0-9]+)*")
+
+DEFAULT_STOCK_PREVIEW_PERIODS: dict = {
+    "default_period": "daily",
+    "pinned": ["daily", "intraday"],
+    "menu": ["weekly", "monthly", "m15", "m60"],
+    "custom": [],
+    "side_intraday": "daily_only",
+    "side_panel": "intraday",
+    "side_indicator_mode": "compact",
+    "side_auto_pairs": {},
+}
+
+
+def validate_stock_preview_periods(raw: object) -> dict:
+    """校验并规范化个股详情周期配置；非法时抛 ValueError。"""
+    if not isinstance(raw, dict):
+        raise ValueError("个股详情周期配置必须为对象")
+
+    allowed_keys = {"default_period", "pinned", "menu", "custom", "side_intraday"} | STOCK_PREVIEW_SIDE_PANEL_FIELDS
+    unknown = set(raw.keys()) - allowed_keys
+    if unknown:
+        raise ValueError(f"包含未知配置项: {', '.join(sorted(unknown))}")
+
+    raw_custom = raw.get("custom", [])
+    if not isinstance(raw_custom, list) or len(raw_custom) > 12:
+        raise ValueError("自定义周期列表无效或超过上限(12)")
+    custom: list[dict] = []
+    custom_ids: set[str] = set()
+    for item in raw_custom:
+        if not isinstance(item, dict):
+            raise ValueError("自定义周期项必须为对象")
+        unit = item.get("unit")
+        mult = item.get("multiplier")
+        if unit not in ("day", "minute") or type(mult) is not int:
+            raise ValueError("自定义周期单位仅支持 day/minute，倍数必须为整数")
+        if unit == "day" and not (2 <= mult <= 120):
+            raise ValueError("自定义日周期必须在 2~120 交易日之间")
+        if unit == "minute" and (not (2 <= mult <= 240) or mult in _BUILTIN_MINUTE_MULTIPLIERS):
+            raise ValueError("自定义分钟周期必须在 2~240 分钟之间且不能与内置周期重复")
+        expected_id = f"custom:{mult}{'d' if unit == 'day' else 'm'}"
+        item_id = item.get("id", expected_id)
+        if item_id != expected_id:
+            raise ValueError(f"自定义周期 ID 与规则不匹配: {item_id}")
+        if expected_id in custom_ids:
+            raise ValueError(f"自定义周期重复: {expected_id}")
+        raw_label = item.get("label")
+        default_label = f"{mult}日" if unit == "day" else f"{mult}分"
+        label = (raw_label.strip() if isinstance(raw_label, str) else "") or default_label
+        if len(label) > 16:
+            raise ValueError("自定义周期名称不能超过 16 个字符")
+        custom_ids.add(expected_id)
+        custom.append({"id": expected_id, "unit": unit, "multiplier": mult, "label": label})
+
+    valid_ids = BUILTIN_STOCK_PREVIEW_PERIOD_IDS | custom_ids
+
+    def _clean_list(name: str, default: list[str], *, allow_empty: bool, max_len: int) -> list[str]:
+        val = raw.get(name, default)
+        if not isinstance(val, list):
+            raise ValueError(f"{name} 必须为列表")
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for entry in val:
+            if not isinstance(entry, str) or entry not in valid_ids:
+                raise ValueError(f"{name} 包含无效周期: {entry}")
+            if entry not in seen:
+                seen.add(entry)
+                cleaned.append(entry)
+        if not allow_empty and not cleaned:
+            raise ValueError(f"{name} 至少保留一个周期")
+        if len(cleaned) > max_len:
+            raise ValueError(f"{name} 超过上限({max_len})")
+        return cleaned
+
+    pinned = _clean_list("pinned", list(DEFAULT_STOCK_PREVIEW_PERIODS["pinned"]), allow_empty=False, max_len=12)
+    pinned_set = set(pinned)
+    menu_raw = _clean_list("menu", list(DEFAULT_STOCK_PREVIEW_PERIODS["menu"]), allow_empty=True, max_len=24)
+    menu = [pid for pid in menu_raw if pid not in pinned_set]
+
+    default_period = raw.get("default_period", DEFAULT_STOCK_PREVIEW_PERIODS["default_period"])
+    if not isinstance(default_period, str) or default_period not in valid_ids:
+        raise ValueError(f"默认周期无效: {default_period}")
+
+    side_intraday = raw.get("side_intraday", DEFAULT_STOCK_PREVIEW_PERIODS["side_intraday"])
+    if not isinstance(side_intraday, str) or side_intraday not in STOCK_PREVIEW_SIDE_INTRADAY_MODES:
+        raise ValueError(f"副面板展开模式无效: {side_intraday}")
+
+    side_panel = raw.get("side_panel", DEFAULT_STOCK_PREVIEW_PERIODS["side_panel"])
+    if not isinstance(side_panel, str) or (
+        side_panel != "auto" and side_panel not in valid_ids and not _SIDE_PANEL_EXTENSION.fullmatch(side_panel)
+    ):
+        raise ValueError(f"副面板类型无效: {side_panel}")
+    side_indicator_mode = raw.get("side_indicator_mode", DEFAULT_STOCK_PREVIEW_PERIODS["side_indicator_mode"])
+    if side_indicator_mode not in ("compact", "custom"):
+        raise ValueError("副面板指标模式仅支持 compact/custom")
+    side_auto_pairs = raw.get("side_auto_pairs", {})
+    if not isinstance(side_auto_pairs, dict):
+        raise ValueError("副面板自动配对必须为对象")
+    for source, target in side_auto_pairs.items():
+        if source == "intraday" or source not in valid_ids or not isinstance(target, str) or (
+            target not in valid_ids or target == source
+        ):
+            raise ValueError(f"副面板自动配对周期无效: {source}")
+
+    return {
+        "default_period": default_period,
+        "pinned": pinned,
+        "menu": menu,
+        "custom": custom,
+        "side_intraday": side_intraday,
+        "side_panel": side_panel,
+        "side_indicator_mode": side_indicator_mode,
+        "side_auto_pairs": dict(side_auto_pairs),
+    }
+
+
+def get_stock_preview_periods() -> dict:
+    raw = load().get("stock_preview_periods")
+    try:
+        return validate_stock_preview_periods({} if raw is None else raw)
+    except ValueError:
+        return validate_stock_preview_periods({})
 
 
 def get_minute_intraday_refresh() -> bool:
@@ -754,7 +957,39 @@ def set_depth_finalize_time(hour: int, minute: int) -> dict:
 
 # 监控与复盘共用的外部推送渠道白名单。
 # 多选: 不推送 = 空数组, 而非 'none'
+# 支持在基础渠道外扩展多飞书目标: feishu:<slug> (第一条默认飞书仍保持 "feishu" 以向后兼容)。
 PUSH_CHANNELS = {"feishu", "wecom", "custom", "email"}
+FEISHU_CHANNEL_DEFAULT = "feishu"
+FEISHU_CHANNEL_PREFIX = "feishu:"
+MAX_FEISHU_WEBHOOKS = 10
+FEISHU_NAME_MAX_LEN = 40
+_FEISHU_EXTRA_ID_RE = re.compile(r"^feishu:[a-z0-9][a-z0-9_-]{0,31}$")
+PAPER_WEBHOOK_DEFAULT_CHANNELS = ("feishu", "wecom", "custom")
+
+
+def is_feishu_channel(channel: object) -> bool:
+    """判断渠道标识是否为飞书通道 (默认 'feishu' 或额外 'feishu:<slug>')。"""
+    return isinstance(channel, str) and (
+        channel == FEISHU_CHANNEL_DEFAULT or bool(_FEISHU_EXTRA_ID_RE.match(channel))
+    )
+
+
+def is_valid_push_channel(channel: object) -> bool:
+    """判断渠道标识是否属于合法推送渠道 (基础渠道或额外飞书通道 ID)。"""
+    return isinstance(channel, str) and (
+        channel in PUSH_CHANNELS or bool(_FEISHU_EXTRA_ID_RE.match(channel))
+    )
+
+
+def clean_push_channels(channels: Iterable[str] | None) -> list[str]:
+    """过滤非法渠道、去重、保序。"""
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for ch in channels or []:
+        if is_valid_push_channel(ch) and ch not in seen:
+            seen.add(ch)
+            cleaned.append(ch)
+    return cleaned
 
 
 def get_review_schedule() -> dict:
@@ -936,7 +1171,7 @@ def get_review_push_channels() -> list[str]:
     d = load()
     raw = d.get("review_push_channels")
     if isinstance(raw, list):
-        return [c for c in raw if c in PUSH_CHANNELS]
+        return clean_push_channels(raw)
     # 兼容老单选字符串
     if d.get("review_push_channel") == "feishu":
         return ["feishu"]
@@ -948,12 +1183,7 @@ def get_review_push_channels() -> list[str]:
 
 def set_review_push_channels(channels: list[str]) -> list[str]:
     """保存复盘推送渠道(多选)。过滤白名单外的值、去重、保序。空列表 = 不推送。"""
-    seen: set[str] = set()
-    cleaned: list[str] = []
-    for c in channels or []:
-        if c in PUSH_CHANNELS and c not in seen:
-            seen.add(c)
-            cleaned.append(c)
+    cleaned = clean_push_channels(channels)
     save({"review_push_channels": cleaned})
     return cleaned
 
@@ -1050,26 +1280,247 @@ def set_system_notify_enabled(enabled: bool) -> bool:
     return bool(enabled)
 
 
+def get_paper_webhook_enabled() -> bool:
+    """模拟盘成交推送开关 — 默认关闭, 需要时在设置页显式打开。
+
+    模拟盘成交走独立通道 (不经监控规则的 webhook_channels 勾选)。默认关闭:
+    配了 Webhook 地址是为了收策略告警, 自动跟单的成交/下单是高频事件, 默认就
+    推会把告警刷没。偏好文件里没有这个键 (新装/重置) 时也按关闭处理, 避免
+    换机器部署后模拟盘推送又回来。
+    """
+    return bool(load().get("paper_webhook_enabled", False))
+
+
+def set_paper_webhook_enabled(enabled: bool) -> bool:
+    """保存模拟盘成交推送开关。"""
+    save({"paper_webhook_enabled": bool(enabled)})
+    return bool(enabled)
+
+
+def get_paper_webhook_channels() -> list[str]:
+    """模拟盘成交推送渠道 (多选)。
+
+    向后兼容: 老用户从未单独配置过该键时, 默认沿用历史行为 (['feishu', 'wecom', 'custom']),
+    仅发给默认飞书/企业微信/第三方 Webhook, 不会意外发给新增的额外飞书群。
+    用户显式保存后按所选列表投递 (允许空列表)。
+    """
+    raw = load().get("paper_webhook_channels")
+    if isinstance(raw, list):
+        return clean_push_channels(raw)
+    return list(PAPER_WEBHOOK_DEFAULT_CHANNELS)
+
+
+def set_paper_webhook_channels(channels: list[str]) -> list[str]:
+    """保存模拟盘成交推送渠道 (多选)。"""
+    cleaned = clean_push_channels(channels)
+    save({"paper_webhook_channels": cleaned})
+    return cleaned
+
+
 def get_feishu_webhook_url() -> str:
-    """飞书自定义机器人 Webhook 地址 — 全局共用一处, 所有启用推送的规则都推到这一个群。"""
-    return load().get("feishu_webhook_url", "")
+    """默认飞书自定义机器人 Webhook 地址 (通道 id='feishu')。"""
+    return str(load().get("feishu_webhook_url") or "")
 
 
 def get_feishu_webhook_secret() -> str:
-    """飞书自定义机器人签名密钥 — 机器人启用「签名校验」时必填, 留空表示不验签。"""
-    return load().get("feishu_webhook_secret", "")
+    """默认飞书自定义机器人签名密钥 (通道 id='feishu')。"""
+    return str(load().get("feishu_webhook_secret") or "")
+
+
+def _sync_default_feishu_item(d: dict, *, url: str | None = None, secret: str | None = None) -> dict:
+    """更新旧单值字段时, 若已存在 feishu_webhooks 列表则同步默认项 (id='feishu')。"""
+    updates: dict = {}
+    if url is not None:
+        updates["feishu_webhook_url"] = url
+    if secret is not None:
+        updates["feishu_webhook_secret"] = secret
+    raw = d.get("feishu_webhooks")
+    if isinstance(raw, list):
+        updated_list: list[dict[str, str]] = []
+        found_default = False
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            copied = dict(item)
+            if copied.get("id") == FEISHU_CHANNEL_DEFAULT:
+                found_default = True
+                if url is not None:
+                    copied["url"] = url
+                if secret is not None:
+                    copied["secret"] = secret
+            updated_list.append(copied)
+        if not found_default:
+            updated_list.insert(0, {
+                "id": FEISHU_CHANNEL_DEFAULT,
+                "name": "飞书",
+                "url": url if url is not None else str(d.get("feishu_webhook_url") or ""),
+                "secret": secret if secret is not None else str(d.get("feishu_webhook_secret") or ""),
+            })
+        updates["feishu_webhooks"] = updated_list
+    return updates
 
 
 def set_feishu_webhook_url(url: str) -> str:
-    """保存飞书 Webhook 地址。传入空串表示清空配置。"""
-    save({"feishu_webhook_url": str(url or "").strip()})
+    """保存默认飞书 Webhook 地址。传入空串表示清空配置。"""
+    cleaned = str(url or "").strip()
+    with _SAVE_LOCK:
+        save(_sync_default_feishu_item(load(), url=cleaned))
     return get_feishu_webhook_url()
 
 
 def set_feishu_webhook_secret(secret: str) -> str:
-    """保存飞书签名密钥。传入空串表示不验签。"""
-    save({"feishu_webhook_secret": str(secret or "").strip()})
+    """保存默认飞书签名密钥。传入空串表示不验签。"""
+    cleaned = str(secret or "").strip()
+    with _SAVE_LOCK:
+        save(_sync_default_feishu_item(load(), secret=cleaned))
     return get_feishu_webhook_secret()
+
+
+def _clean_feishu_name(name: object, fallback: str) -> str:
+    text = str(name or "").strip()[:FEISHU_NAME_MAX_LEN]
+    return text or fallback
+
+
+def get_feishu_webhooks() -> list[dict[str, str]]:
+    """返回全部飞书 Webhook 通道列表 (至少包含首位 id='feishu' 默认项)。
+
+    默认项的 url/secret 经 get_feishu_webhook_url/secret 读取, 保持与历史单字段及测试
+    monkeypatch 的单一事实源一致; 其展示名称允许用户自由修改而不影响渠道 ID 绑定。
+    """
+    d = load()
+    raw = d.get("feishu_webhooks")
+    default_url = str(get_feishu_webhook_url() or "").strip()
+    default_secret = str(get_feishu_webhook_secret() or "").strip()
+    default_name = "飞书"
+    extras: list[dict[str, str]] = []
+    seen: set[str] = {FEISHU_CHANNEL_DEFAULT}
+
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("id") or "").strip()
+            if cid == FEISHU_CHANNEL_DEFAULT:
+                default_name = _clean_feishu_name(item.get("name"), "飞书")
+                continue
+            if not _FEISHU_EXTRA_ID_RE.match(cid) or cid in seen:
+                continue
+            seen.add(cid)
+            fallback = f"飞书 {len(extras) + 2}"
+            extras.append({
+                "id": cid,
+                "name": _clean_feishu_name(item.get("name"), fallback),
+                "url": str(item.get("url") or "").strip(),
+                "secret": str(item.get("secret") or "").strip(),
+            })
+            if len(extras) >= MAX_FEISHU_WEBHOOKS - 1:
+                break
+
+    return [
+        {
+            "id": FEISHU_CHANNEL_DEFAULT,
+            "name": default_name,
+            "url": default_url,
+            "secret": default_secret,
+        },
+        *extras,
+    ]
+
+
+def get_feishu_webhook(channel_id: str) -> dict[str, str] | None:
+    """按通道 ID ('feishu' 或 'feishu:<slug>') 获取对应飞书配置; 不存在返回 None。"""
+    if not is_feishu_channel(channel_id):
+        return None
+    for item in get_feishu_webhooks():
+        if item["id"] == channel_id:
+            return item
+    return None
+
+
+def set_feishu_webhooks(items: list[dict]) -> list[dict[str, str]]:
+    """保存全部飞书 Webhook 通道列表, 并同步默认项旧字段与失效通道引用。
+
+    - 首位始终为 id='feishu' 默认项 (兼容历史单飞书配置与旧规则绑定);
+    - 额外项使用稳定 id='feishu:<slug>' (缺省自动生成);
+    - 每条的 name 允许随时修改, 不改变 id;
+    - 删除额外飞书时自动从全局默认/复盘/模拟盘渠道列表移除失效 id。
+    """
+    if len(items) > MAX_FEISHU_WEBHOOKS:
+        raise ValueError(f"飞书通道最多配置 {MAX_FEISHU_WEBHOOKS} 个")
+
+    seen: set[str] = set()
+    default_item: dict[str, str] | None = None
+    extras: list[dict[str, str]] = []
+
+    for idx, raw in enumerate(items):
+        if not isinstance(raw, dict):
+            raise ValueError("飞书通道格式无效")
+        raw_id = str(raw.get("id") or "").strip()
+        url = str(raw.get("url") or "").strip()
+        secret = str(raw.get("secret") or "").strip()
+
+        if raw_id == FEISHU_CHANNEL_DEFAULT or (idx == 0 and not raw_id and default_item is None):
+            cid = FEISHU_CHANNEL_DEFAULT
+        elif not raw_id:
+            while True:
+                candidate = f"{FEISHU_CHANNEL_PREFIX}{secrets.token_hex(4)}"
+                if candidate not in seen:
+                    cid = candidate
+                    break
+        elif _FEISHU_EXTRA_ID_RE.match(raw_id):
+            cid = raw_id
+        else:
+            raise ValueError(f"非法的飞书通道 ID: {raw_id}")
+
+        if cid in seen:
+            raise ValueError(f"重复的飞书通道 ID: {cid}")
+        seen.add(cid)
+
+        fallback_name = "飞书" if cid == FEISHU_CHANNEL_DEFAULT else f"飞书 {len(extras) + 2}"
+        normalized = {
+            "id": cid,
+            "name": _clean_feishu_name(raw.get("name"), fallback_name),
+            "url": url,
+            "secret": secret,
+        }
+        if cid == FEISHU_CHANNEL_DEFAULT:
+            default_item = normalized
+        else:
+            extras.append(normalized)
+
+    if default_item is None:
+        default_item = {
+            "id": FEISHU_CHANNEL_DEFAULT,
+            "name": "飞书",
+            "url": "",
+            "secret": "",
+        }
+
+    saved_list = [default_item, *extras[: MAX_FEISHU_WEBHOOKS - 1]]
+    valid_feishu_ids = {item["id"] for item in saved_list}
+
+    def _prune_deleted(channels: list[str]) -> list[str]:
+        return [
+            ch for ch in clean_push_channels(channels)
+            if not is_feishu_channel(ch) or ch in valid_feishu_ids
+        ]
+
+    with _SAVE_LOCK:
+        cur = load()
+        updates: dict = {
+            "feishu_webhooks": saved_list,
+            "feishu_webhook_url": default_item["url"],
+            "feishu_webhook_secret": default_item["secret"],
+        }
+        if isinstance(cur.get("webhook_default_channels"), list):
+            updates["webhook_default_channels"] = _prune_deleted(cur["webhook_default_channels"])
+        if isinstance(cur.get("review_push_channels"), list):
+            updates["review_push_channels"] = _prune_deleted(cur["review_push_channels"])
+        if isinstance(cur.get("paper_webhook_channels"), list):
+            updates["paper_webhook_channels"] = _prune_deleted(cur["paper_webhook_channels"])
+        save(updates)
+
+    return get_feishu_webhooks()
 
 
 def get_wecom_webhook_url() -> str:
@@ -1222,7 +1673,7 @@ def get_webhook_default_channels() -> list[str]:
     d = load()
     raw = d.get("webhook_default_channels")
     if isinstance(raw, list):
-        return [c for c in raw if c in PUSH_CHANNELS]
+        return clean_push_channels(raw)
     # 兼容老布尔开关 (勾选即双推)
     if d.get("webhook_enabled_default") is True:
         return ["feishu", "wecom"]
@@ -1231,12 +1682,7 @@ def get_webhook_default_channels() -> list[str]:
 
 def set_webhook_default_channels(channels: list[str]) -> list[str]:
     """保存新建规则默认推送渠道 (多选)。过滤白名单外、去重、保序。空列表 = 不推送。"""
-    seen: set[str] = set()
-    cleaned: list[str] = []
-    for c in channels or []:
-        if c in PUSH_CHANNELS and c not in seen:
-            seen.add(c)
-            cleaned.append(c)
+    cleaned = clean_push_channels(channels)
     save({"webhook_default_channels": cleaned})
     return cleaned
 

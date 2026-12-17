@@ -50,8 +50,8 @@ from app.backtest.matrix import (
 from app.backtest.price_basis import BacktestPriceBasis, BackwardAdjustment
 from app.config import settings
 from app.enriched_generation import EnrichedGenerationUnavailableError
-from app.parquet import scan_enriched_parquet
-from app.tickflow.repository import KlineRepository
+from app.parquet import parquet_glob, scan_enriched_parquet
+from app.repository import KlineRepository
 
 if TYPE_CHECKING:
     from app.backtest.snapshot import SnapshotDailySource
@@ -515,7 +515,7 @@ class BacktestEngine:
         """Load a matrix-native backtest directly from projected parquet batches."""
         if feature_plan.execution_backend != "matrix_native":
             raise ValueError("direct market matrix loading requires matrix_native backend")
-        from app.tickflow.repository import enriched_dirname
+        from app.repository import enriched_dirname
 
         parquet_root = self.repo.store.data_dir / enriched_dirname(asset_type)
         instruments = self.repo.get_instruments_asset(asset_type)
@@ -670,8 +670,8 @@ class BacktestEngine:
         except Exception as e:  # noqa: BLE001
             logger.debug("backtest load panel cache miss: %s", e)
 
-        from app.tickflow.repository import enriched_dirname
-        enriched_glob = str(self.repo.store.data_dir / enriched_dirname(asset_type) / "**" / "*.parquet")
+        from app.repository import enriched_dirname
+        enriched_glob = parquet_glob(self.repo.store.data_dir / enriched_dirname(asset_type))
 
         try:
             lf = scan_enriched_parquet(enriched_glob)
@@ -734,7 +734,9 @@ class BacktestEngine:
         symbols: list[str],
         dates_needed: set,
         asset_type: str,
-        *, evidence=None,
+        *,
+        evidence=None,
+        raw_prices: bool = False,
     ) -> dict:
         """按触发日加载分钟K, 返回 {(symbol, date_str): float64 2D ndarray}。
 
@@ -766,7 +768,10 @@ class BacktestEngine:
         numeric_cols = BacktestEngine._MINUTE_NUMERIC_COLS
         from app.services.minute_adjust import MinutePriceBasisError
 
-        reader = getattr(repo, "get_minute_for_backtest", None) or repo.get_minute_by_dates
+        # 仅在矩阵携带 price_scale (hfq/dynamic) 时读取原始成交价分钟K;
+        # 默认前复权 (price_scale is None) 必须读前复权分钟K, 保持与日线 OHLC / reference_price 同基准。
+        adjusted_reader = getattr(repo, "get_persisted_minute_by_dates", None) or repo.get_minute_by_dates
+        reader = (getattr(repo, "get_minute_for_backtest", None) or adjusted_reader) if raw_prices else adjusted_reader
         for i in range(0, len(date_objs), BATCH):
             batch = date_objs[i:i + BATCH]
             # 同批内按 1m/5m 分组分别读: 缺 1m 分区时降级 5m, 与分钟回放同口径。
@@ -815,12 +820,13 @@ class BacktestEngine:
     def _execution(self) -> LegacySimulator:
         # The host owns minute I/O and evidence; the simulator sees only arrays.
         return LegacySimulator(
-            minute_loader=lambda symbols, dates, asset_type: self._load_minute_for_fills(
+            minute_loader=lambda symbols, dates, asset_type, *, raw_prices=False: self._load_minute_for_fills(
                 self.repo,
                 symbols,
                 dates,
                 asset_type,
                 evidence=self._evidence,
+                raw_prices=raw_prices,
             )
         )
 

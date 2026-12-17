@@ -139,11 +139,12 @@ def test_historical_turnover_uses_only_available_share_capital(monkeypatch):
         historical_shares=shares,
     )
 
-    # 2026-11 起当天行也走股本表: instruments 是早间快照, 而东财的股本变动
-    # 常到盘后才更新, 用 instruments 会让「送转/解禁/定增上市」当天的换手率
-    # 按变更前股本算。所以 today(2026-07-18) 这一行取 2024-06-30 的 50M → 2.0,
-    # 而不再是 instruments 的 200M → 0.5。
-    assert result["turnover_rate"].to_list() == pytest.approx([0.5, 0.5, 1.0, 2.0, 2.0])
+    # 两条口径合并后的行为:
+    # ① 缺失 announce_date 的 2024-06-30 记录不得按 period_end 提前生效 (上游修正),
+    #    故 2024-04-15 之后仍沿用 100M;
+    # ② 当天行也走股本表 (instruments 是早间快照, 股本变动常到盘后才更新), 今天
+    #    2026-07-18 取历史表最新 100M → 1.0, 不再是 instruments 的 200M → 0.5。
+    assert result["turnover_rate"].to_list() == pytest.approx([0.5, 0.5, 1.0, 1.0, 1.0])
 
 
 def test_turnover_without_share_history_keeps_existing_behavior(monkeypatch):
@@ -181,3 +182,22 @@ def test_data_status_includes_share_history(tmp_path):
     assert result is not None
     assert result["rows"] == 3
     assert result["tables"]["shares"] == {"rows": 3, "symbols": 2}
+
+
+def test_turnover_keeps_stored_value_when_share_capital_missing(monkeypatch):
+    """#622: 股本缺失算不出换手率时保留已落盘值, 算得出时以重算值为准。"""
+    monkeypatch.setattr(pipeline, "cn_today", lambda: date(2026, 7, 18))
+    bars = pl.DataFrame({
+        "symbol": ["600000.SH", "000001.SZ"],
+        "date": [date(2024, 4, 15)] * 2,
+        "volume": [10_000.0, 10_000.0],
+        "turnover_rate": [3.2, 9.9],
+    })
+    instruments = pl.DataFrame({
+        "symbol": ["600000.SH", "000001.SZ"],
+        "float_shares": [None, 200_000_000.0],
+    })
+
+    result = pipeline.compute_limit_signals(bars, instruments, needed={"turnover_rate"})
+
+    assert result["turnover_rate"].to_list() == pytest.approx([3.2, 0.5])

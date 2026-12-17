@@ -11,7 +11,7 @@ from app.backtest.engine import BacktestEngine, SimResult
 from app.backtest.matrix import build_market_data_matrix, make_signal_matrix, rolling_mean
 from app.backtest.strategy import StrategyBacktestConfig, StrategyBacktestService
 from app.services import regime_builder
-from app.strategy.engine import StrategyDef
+from app.strategy.engine import StrategyDef, StrategyEngine
 
 
 def _strategy(**kwargs) -> StrategyDef:
@@ -698,3 +698,130 @@ def test_full_mode_reports_factor_attribution():
     assert attribution["n_win"] == 1 and attribution["n_lose"] == 0
     assert attribution["factors"][0]["factor"] == "factor"
     assert attribution["factors"][0]["win_mean"] == 5.0
+
+
+@pytest.mark.parametrize("use_history", [False, True])
+@pytest.mark.parametrize(("descending", "winner"), [(True, "A"), (False, "B")])
+def test_overlay_and_score_order_select_same_stock_as_scanner(descending, winner, use_history):
+    from app.strategy.engine import StrategyDataContext, StrategyEngine
+
+    start = date(2024, 1, 2)
+    panel = pl.DataFrame([
+        {"symbol": sym, "name": sym, "date": start + timedelta(days=day),
+         "open": 10., "high": 10., "low": 10., "close": 10., "amount": 1000.,
+         "volume": 1000., "x": x, "y": y, "eligible": eligible}
+        for sym, x, y, eligible in [("A", 2., 0., 1), ("B", 0., 1., 1), ("C", 100., 0., 0)]
+        for day in range(3)
+    ])
+    weights = {"x": 0.6, "y": 0.4}
+    strategy = _strategy(meta={"id": "test", "name": "test", "scoring": weights,
+                               "order_by": "score", "descending": descending, "params": []})
+    if use_history:
+        strategy.execution_backend = "python_history_legacy"
+        strategy.filter_history_fn = lambda frame, params: frame
+        strategy.filter_fn = None
+    overrides = {"overlay_filter": [{"left": "eligible", "op": "==", "right": "1"}],
+                 "score_min": 30, "score_max": 70}
+    scanner = StrategyEngine()
+    scanner._strategies["test"] = strategy
+    today = panel.filter(pl.col("date") == start)
+    screen = scanner.run("test", StrategyDataContext("stock", "1d", start, current=today, history=today),
+                         overrides=overrides)
+    assert screen.rows[0]["symbol"] == winner
+    assert screen.scores == pytest.approx({"A": 60., "B": 40.})
+
+    class MatrixEngine(_EngineStub):
+        def simulate_market_matrix(self, matrix, config, *args, **kwargs):
+            self.sim_matrix = matrix
+            return BacktestEngine(repo=self.repo).simulate_market_matrix(matrix, config, *args, **kwargs)
+
+    service = StrategyBacktestService(MatrixEngine(panel), _StrategyEngineStub(strategy))
+    result = service.run(StrategyBacktestConfig(
+        strategy_id="test", symbols=None, start=start, end=start + timedelta(days=2),
+        matching="close_t", mode="position", overrides=overrides, max_positions=1,
+    ))
+    assert result.error is None
+    assert result.trades[0]["symbol"] == winner
+    scores = service.engine.sim_matrix.score
+    assert scores[0, :2].tolist() == pytest.approx([60., 40.])
+
+
+def test_history_and_row_filters_both_apply_and_errors_stop_selection():
+    panel = pl.DataFrame({"symbol": ["A", "B", "C"], "date": [date(2026, 11, 26)] * 3})
+    strategy = _strategy(filter_history_fn=lambda frame, params: frame.head(2),
+                         filter_fn=lambda frame, params: pl.col("symbol") == "B")
+    service = StrategyBacktestService(_EngineStub(panel), _StrategyEngineStub(strategy))
+    mask = service._build_candidate_filter_mask(panel, strategy, {})
+    assert panel.filter(mask)["symbol"].to_list() == ["B"]
+
+    def failed_history(frame, params):
+        raise RuntimeError("missing history")
+
+    strategy.filter_history_fn = failed_history
+    with pytest.raises(ValueError, match="missing history"):
+        service._build_candidate_filter_mask(panel, strategy, {})
+
+
+@pytest.mark.parametrize("eager", [True, False])
+def test_row_filter_uses_each_days_candidates_after_basic_filter(eager):
+    start = date(2024, 1, 2)
+    panel = pl.DataFrame([
+        {"symbol": symbol, "date": start + timedelta(days=day), "close": close, "strength": strength}
+        for day, values in enumerate(([2., 4., 100.], [20., 40., 1000.]))
+        for symbol, close, strength in zip(["A", "B", "C"], [10., 10., 100.], values, strict=True)
+    ])
+    def row_filter(frame, params):
+        mean = frame["strength"].mean() if eager else pl.col("strength").mean()
+        return pl.col("strength") >= mean
+
+    strategy = _strategy(filter_fn=row_filter)
+    service = StrategyBacktestService(_EngineStub(panel), _StrategyEngineStub(strategy))
+    _, candidate, _, _ = service._evaluate_panel_decisions(
+        panel, strategy, {}, {}, {"price_max": 20.0}, [], [],
+    )
+    assert panel.filter(candidate)["symbol"].to_list() == ["B", "B"]
+
+
+def test_daily_strategy_batch_filter_preserves_candidates_and_sells_at_next_open(tmp_path):
+    (tmp_path / "test.py").write_text(
+        """import polars as pl
+
+META = {"id": "test", "name": "Batch test", "basic_filter": {"enabled": False}}
+MAX_HOLD_DAYS = 1
+
+def filter(df, params):
+    return pl.col("symbol") == "600000.SH"
+
+def filter_backtest(df, params):
+    return df.filter(pl.col("symbol") == "600000.SH")
+""",
+        encoding="utf-8",
+    )
+    friday, monday, tuesday = date(2026, 11, 20), date(2026, 11, 23), date(2026, 11, 24)
+    panel = pl.DataFrame([
+        {"symbol": symbol, "name": symbol, "date": day, "open": opening, "high": opening + .2,
+         "low": opening - .1, "close": opening + .1, "volume": 1000., "amount": 100000.,
+         "signal_limit_up": False, "signal_limit_down": False}
+        for symbol in ("600000.SH", "600001.SH")
+        for day, opening in ((friday, 10.), (monday, 11.), (tuesday, 12.))
+    ])
+    strategy_engine = StrategyEngine(strategy_dirs=[tmp_path])
+    strategy = strategy_engine.get("test")
+    assert callable(strategy.filter_backtest_fn)
+    engine = BacktestEngine(repo=None)  # type: ignore[arg-type]
+    engine.load_panel_for_backtest = lambda *args, **kwargs: panel  # type: ignore[method-assign]
+    service = StrategyBacktestService(engine, strategy_engine)
+    basic = pl.Series([True, False, True, True, True, True])
+    batch = service._build_candidate_filter_mask(panel, strategy, {}, basic)
+    one_day = _strategy(filter_fn=strategy.filter_fn)
+    assert batch.equals(service._build_candidate_filter_mask(panel, one_day, {}, basic))
+
+    result = service.run(StrategyBacktestConfig(
+        strategy_id="test", symbols=None, start=friday, end=tuesday, mode="position",
+        entry_fill="open_t", exit_fill="open_t+1", max_positions=1,
+    ))
+    assert result.error is None
+    assert [(trade["entry_date"], trade["exit_date"], trade["exit_reason"]) for trade in result.trades] == [
+        (str(friday), str(monday), "max_hold"),
+    ]
+    assert result.trades[0]["exit_price"] == pytest.approx(11.0)

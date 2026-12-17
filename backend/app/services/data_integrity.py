@@ -95,7 +95,7 @@ def inspect_invalid_history(root: Path, table: str, files: list[Path], invalid: 
     # 与重算入口同一口径: 旧分片没有 date 列, 必须按 date= 目录名补列, 否则
     # 这里的 date 连接一行都对不上, 只能退化成「定位不到具体分区」。
     paths = (
-        scan_daily_partitioned(files, include_file_paths="__integrity_file")
+        scan_daily_partitioned(files, glob=False, include_file_paths="__integrity_file")
         .join(invalid.select("symbol", "date").unique().lazy(),
               on=["symbol", "date"], how="semi", nulls_equal=True)
         .select("__integrity_file").unique().collect(engine="streaming")["__integrity_file"]
@@ -192,7 +192,7 @@ def _quote_ts_max_ms(part_dir: Path) -> int | None:
             if file_max is None and meta.num_rows > 0:
                 # statistics 未写入 → 回退列扫描
                 file_max = (
-                    pl.scan_parquet(path)
+                    pl.scan_parquet(path, glob=False)
                     .select(pl.col("quote_ts").max())
                     .collect()
                     .item()
@@ -243,14 +243,14 @@ def _partition_snapshot_defects(
 
     for path in sorted(part_dir.glob("*.parquet")):
         try:
-            schema = pl.read_parquet_schema(path)
+            schema = pl.scan_parquet(path, glob=False).collect_schema()
             if "quote_ts" not in schema:
                 continue
             columns = [
                 name for name in ("symbol", "quote_ts", "volume", "amount")
                 if name in schema
             ]
-            frame = pl.read_parquet(path, columns=columns).with_columns(
+            frame = pl.read_parquet(path, glob=False, columns=columns).with_columns(
                 pl.col("quote_ts").cast(pl.Int64, strict=False),
             )
             has_symbol = "symbol" in frame.columns
@@ -665,7 +665,7 @@ def launch_integrity_repair(
     if repo is None or capset is None:
         return None, False
     try:
-        from app.tickflow.capabilities import Cap
+        from app.data_providers.capability_set import Cap
 
         if not capset.has(Cap.KLINE_DAILY_BATCH):
             logger.info("integrity repair skipped: no KLINE_DAILY_BATCH capability")

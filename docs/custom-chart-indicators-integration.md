@@ -1,6 +1,6 @@
 # TSP 自定义图表指标最小接入方案
 
-以下记录源自 v0.3.38 阶段的指标接入，兼容层沿用至当前候选工作区。用户操作与公式范围以[自定义图表指标](custom-chart-indicators.md)为准。个股详情使用 `codex/custom-chart-indicators` 工作快照 `d5f2ab3a` 的图表布局。宽屏下，视图和区间选择位于顶栏右侧，窄屏时可换行。日 K 和单日分时在宽屏共享标题、指标栏和读数的行高，每张图的价格主图下方绘制一条共用时间轴。TSP 提供已加载的行情和配置，公式计算只接收 K 线、周期及参数，返回数值序列和绘图指令。数据源、回测任务和商业价格视图由各自的现有入口管理。
+以下记录源自 v0.3.38 阶段的指标接入，兼容层沿用至当前候选工作区。用户操作与公式范围以[自定义图表指标](custom-chart-indicators.md)为准。个股详情使用 `codex/custom-chart-indicators` 工作快照 `d5f2ab3a` 的图表布局。宽屏下，视图和区间选择位于顶栏右侧，窄屏时可换行。日 K 和单日分时在宽屏共享标题、指标栏和读数的行高，每张图的价格主图下方绘制一条共用时间轴。TSP 提供已加载的行情和配置，公式计算只接收 K 线、周期及参数，返回数值序列和绘图指令。数据源、回测任务和需授权的价格视图由各自的现有入口管理。
 
 候选已按下述边界接入。图表入口、公式用法和文件迁移步骤见[自定义图表指标用户指南](custom-chart-indicators.md)。
 
@@ -34,7 +34,7 @@ flowchart LR
 ## 最小接入步骤
 
 1. **启用图表模块。** 提取指标计算、服务、路由和编辑器，在 TSP 注册草稿中的 `/api/chart-indicators`。前端只增加指标 API、查询键及个股图表的挂载和参数透传。复用现有的切股、日期选择、补齐、提醒与详情插槽。当前插槽支持独立标签和底部面板，图中叠加由现有图表组件承接。[个股图表入口](../frontend/src/components/StockPreviewDialogContent.tsx) · [现有插槽契约](secondary-development.md#32-当前插槽契约)
-2. **绑定公式和行情。** 在既有 DSL 编译器中绑定图表字段、数值参数和别名。图表专用算子只在传入图表字段时开放。可见 K 线由图表传入，预热用 `get_daily_asset()` 或 `get_minute_range()` 读取早于图表首根 K 线的数据。结果缓存使用标的、周期、完整输入行情、公式和参数。预热缓存依据日线数据代际、涉及的分钟分区和复权因子版本。[现有 DSL](../backend/app/factors/dsl.py) · [行情仓库](../backend/app/tickflow/repository.py)
+2. **绑定公式和行情。** 在既有 DSL 编译器中绑定图表字段、数值参数和别名。图表专用算子只在传入图表字段时开放。可见 K 线由图表传入，预热用 `get_daily_asset()` 或 `get_minute_range()` 读取早于图表首根 K 线的数据。结果缓存使用标的、周期、完整输入行情、公式和参数。预热缓存依据日线数据代际、涉及的分钟分区和复权因子版本。[现有 DSL](../backend/app/factors/dsl.py) · [行情仓库](../backend/app/repository.py)
 3. **保存、分享和恢复。** 使用现有 `user_data/preferences.json` 的 `chart_indicators` 段。以当前桌面工作区为配置范围，多窗口保存按 `revision` 检查，遇到冲突保留草稿。把该段从 `data_source_stamp()` 排除，避免编辑指标使行情缓存失效。导入中心识别 `tick-chart-indicators` v1 的 JSON，展示新增、复用和同 ID 冲突，由用户选择覆盖。配置备份包含各视图布局和本图参数。恢复前校验指标段，缺少该段的旧备份保留本机指标库。[偏好服务](../backend/app/services/preferences.py) · [导入中心](../backend/app/services/import_center.py) · [配置备份](../backend/app/services/config_backup.py)
 
 已启用且可见的指标按当前图表批量求值，切股时取消过期请求。沿用草稿的每库 48 个指标、每视图 10 个按钮、单次 12,000 根可见 K 线和 8 MiB 指标包上限。端到端验收用实时追加、旧行情修订和连续切股核对缓存更新。历史不足时提示预热缺口，分时每日重置由用户选择。

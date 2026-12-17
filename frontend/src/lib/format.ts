@@ -44,11 +44,19 @@ export function priceColorClass(v: number | null | undefined): string {
   return v > 0 ? 'text-bull' : 'text-bear'
 }
 
+export function priceReadoutColorClass(value: number | null | undefined, prevClose: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value) || prevClose == null || !Number.isFinite(prevClose) || prevClose <= 0) return 'text-secondary'
+  if (value > prevClose) return 'text-red-700 dark:text-bull'
+  return value < prevClose ? 'text-green-700 dark:text-bear' : 'text-secondary'
+}
+
 export function fmtBigNum(v: number | null | undefined): string {
-  if (v == null || Number.isNaN(v)) return '—'
-  if (v >= 1_000_000_000_000) return `${(v / 1_000_000_000_000).toFixed(2)}万亿`
-  if (v >= 100_000_000) return `${(v / 100_000_000).toFixed(2)}亿`
-  if (v >= 10_000) return `${(v / 10_000).toFixed(0)}万`
+  if (v == null || !Number.isFinite(v)) return '—'
+  const sign = v < 0 ? '-' : ''
+  const a = Math.abs(v)
+  if (a >= 1_000_000_000_000) return `${sign}${(a / 1_000_000_000_000).toFixed(2)}万亿`
+  if (a >= 100_000_000) return `${sign}${(a / 100_000_000).toFixed(2)}亿`
+  if (a >= 10_000) return `${sign}${(a / 10_000).toFixed(0)}万`
   return v.toFixed(0)
 }
 

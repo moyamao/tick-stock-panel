@@ -35,6 +35,7 @@ from app.enriched_generation import (
 )
 from app.market_time import cn_today
 from app.parquet import (
+    parquet_glob,
     scan_daily_partitioned,
     scan_enriched_parquet,
     scan_parquet_compat,
@@ -805,12 +806,15 @@ def compute_limit_signals(
 
     # 计算换手率(%) = volume(手) * 10000 / float_shares(股)
     if "turnover_rate" in want and "float_shares" in df.columns and "volume" in df.columns:
-        df = df.with_columns(
+        computed = (
             pl.when(pl.col("float_shares") > 0)
               .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
               .otherwise(None)
-              .alias("turnover_rate")
         )
+        # 股本缺失算不出时保留已落盘的换手率 (同为百分数口径), 不把有效值冲成空 (#622)
+        if "turnover_rate" in df.columns:
+            computed = pl.coalesce(computed, pl.col("turnover_rate").cast(pl.Float64, strict=False))
+        df = df.with_columns(computed.alias("turnover_rate"))
     elif "turnover_rate" in want and "turnover_rate" not in df.columns:
         df = df.with_columns(pl.lit(None).cast(pl.Float64).alias("turnover_rate"))
 
@@ -1157,7 +1161,7 @@ def load_benchmark_momentum(data_dir: Path) -> pl.DataFrame | None:
 
     frame: pl.DataFrame | None = None
     try:
-        index_glob = str(Path(data_dir) / "kline_index_daily" / "**" / "*.parquet")
+        index_glob = parquet_glob(Path(data_dir) / "kline_index_daily")
         wanted: list[str] = []
         bench_of: dict[str, str] = {}
         for bench_key, candidates in _BENCHMARK_PREFERENCE.items():
@@ -1551,8 +1555,8 @@ def recompute_daily_symbols(
     复用正式的复权、历史股本、停牌及连板计算, 不用已有 enriched 作原始价格前缀。
     均线/MACD 等宽指标由现有读取链按新版本重新计算。
     """
+    from app.repository import daily_dirname, enriched_dirname
     from app.services import daily_health, data_integrity, preferences
-    from app.tickflow.repository import daily_dirname, enriched_dirname
 
     root = Path(repo.store.data_dir)
     files = repo.daily_repair_files(asset_type)
@@ -1607,7 +1611,7 @@ def recompute_daily_symbols(
         publication.abandon()
         raise
     table = enriched_dirname(asset_type)
-    repo.refresh_view("kline_enriched" if asset_type == "stock" else table, str(root / table / "**/*.parquet"))
+    repo.refresh_view("kline_enriched" if asset_type == "stock" else table, parquet_glob(root / table))
     repo.invalidate_enriched_asset(asset_type)
     return written
 
@@ -1684,7 +1688,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
     daily_dir = d / "kline_daily"
     enriched_base = d / "kline_daily_enriched"
     factor_path = d / "adj_factor" / "all.parquet"
-    inst_glob = str(d / "instruments" / "**" / "*.parquet")
+    inst_glob = parquet_glob(d / "instruments")
 
     daily_files = (
         sorted(str(p) for p in daily_dir.rglob("*.parquet")) if daily_dir.exists() else []
@@ -1805,7 +1809,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                     out.parent.mkdir(parents=True, exist_ok=True)
                     date_df_storage = _select_storage_cols(date_df)
                     if out.exists():
-                        existing = pl.read_parquet(out)
+                        existing = pl.read_parquet(out, glob=False)
                         existing = existing.filter(~pl.col("symbol").is_in(list(sym_set)))
                         date_df_storage = pl.concat([existing, date_df_storage], how="diagonal_relaxed")
                     date_df_storage = date_df_storage.sort(["symbol"])
@@ -1919,7 +1923,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                         out.parent.mkdir(parents=True, exist_ok=True)
                         date_df_storage = _select_storage_cols(date_df)
                         if out.exists():
-                            existing = pl.read_parquet(out)
+                            existing = pl.read_parquet(out, glob=False)
                             existing = existing.filter(~pl.col("symbol").is_in(batch_syms))
                             date_df_storage = pl.concat([existing, date_df_storage], how="diagonal_relaxed")
                         date_df_storage = date_df_storage.sort(["symbol"])
@@ -1962,7 +1966,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                 if p.is_dir()
             }
             unique_dates = sorted(
-                scan_enriched_parquet(staging_files).select("date").unique()
+                scan_enriched_parquet(staging_files, glob=False).select("date").unique()
                 .collect()["date"].to_list()
             )
             rebuilt_dates = {
@@ -1993,7 +1997,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                 lo = unique_dates[ci]
                 hi = unique_dates[min(ci + chunk, len(unique_dates)) - 1]
                 block = (
-                    scan_enriched_parquet(staging_files)
+                    scan_enriched_parquet(staging_files, glob=False)
                     .filter((pl.col("date") >= lo) & (pl.col("date") <= hi))
                     .sort(["date", "symbol"])
                     .collect(streaming=True)
@@ -2024,7 +2028,7 @@ def _load_factors(factor_path: Path) -> pl.DataFrame:
     if not factor_path.exists():
         return pl.DataFrame()
     try:
-        return pl.read_parquet(factor_path)
+        return pl.read_parquet(factor_path, glob=False)
     except Exception as e:  # noqa: BLE001
         logger.warning("复权因子读取失败: %s", e)
         return pl.DataFrame()
@@ -2042,7 +2046,7 @@ def _load_recent_history(enriched_base: Path, symbols: list[str], days: int) -> 
     try:
         lf = (
             scan_enriched_parquet(
-                str(enriched_base / "**" / "*.parquet"),
+                parquet_glob(enriched_base),
                 cast_options=cast_options,
             )
             .filter(
@@ -2140,11 +2144,11 @@ def compute_enriched_today(
     if "prev_close" not in df.columns:
         prev_close = pl.col("close_right") if "close_right" in df.columns else pl.col("close")
         df = df.with_columns(prev_close.alias("prev_close"))
-    elif "_adj_factor" in df.columns:
-        # 保存 API 原始前收盘价 (用于涨跌停价计算)
+    else:
+        # 行情源的当日参考价在任何复权转换前保存，涨跌停判定使用原价。
         df = df.with_columns(pl.col("prev_close").alias("_prev_close_raw"))
-        # API 返回的 prev_close 是原始价, 乘复权因子对齐复权价 (用于 change_pct)
-        df = df.with_columns((pl.col("prev_close") * pl.col("_adj_factor").fill_null(1.0)).alias("prev_close"))
+        if "_adj_factor" in df.columns:
+            df = df.with_columns((pl.col("prev_close") * pl.col("_adj_factor").fill_null(1.0)).alias("prev_close"))
 
     # change_pct / change_amount / amplitude: 有则直接用, 无则计算
     if "change_pct" not in df.columns:
@@ -2329,6 +2333,18 @@ def compute_enriched_today(
     # ---- 涨跌停判定价 + 换手率 + 连板 (信号布尔列由定义注入) ----
     if instruments is not None and not instruments.is_empty():
         df = _compute_limit_signals_today(df, instruments)
+    else:
+        # 无 instruments 时无法可靠算换手率与连板: 补显式空值列保持存储 schema 完整,
+        # 绝不伪装为 0, 同时避免下游策略按列名引用直接 ColumnNotFoundError (#622)
+        missing_storage: list[pl.Expr] = []
+        if "turnover_rate" not in df.columns:
+            missing_storage.append(pl.lit(None, dtype=pl.Float64).alias("turnover_rate"))
+        if "consecutive_limit_ups" not in df.columns:
+            missing_storage.append(pl.lit(None, dtype=pl.UInt32).alias("consecutive_limit_ups"))
+        if "consecutive_limit_downs" not in df.columns:
+            missing_storage.append(pl.lit(None, dtype=pl.UInt32).alias("consecutive_limit_downs"))
+        if missing_storage:
+            df = df.with_columns(missing_storage)
 
     # ---- 清理内部列 ----
     drop_cols = [
@@ -2410,27 +2426,27 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
 
     df = df.join(inst_subset, on="symbol", how="left", suffix="_inst")
 
-    # 换手率: API 有则直接用, 无则从 float_shares 计算
-    if "turnover_rate" not in df.columns:
-        if "float_shares" in df.columns and "volume" in df.columns:
+    # 换手率: API 有则直接用, 缺失值或无列时从 float_shares 补算; 都不可用时补空列防缺列 (#622)
+    if "float_shares" in df.columns and "volume" in df.columns:
+        computed = (
+            pl.when(pl.col("float_shares") > 0)
+              .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
+              .otherwise(None)
+        )
+        if "turnover_rate" in df.columns:
             df = df.with_columns(
-                pl.when(pl.col("float_shares") > 0)
-                  .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
-                  .otherwise(None)
+                pl.coalesce(pl.col("turnover_rate").cast(pl.Float64, strict=False), computed)
                   .alias("turnover_rate")
             )
+        else:
+            df = df.with_columns(computed.alias("turnover_rate"))
+    elif "turnover_rate" not in df.columns:
+        df = df.with_columns(pl.lit(None, dtype=pl.Float64).alias("turnover_rate"))
 
     # 涨跌停 (用 raw_close / raw_high 和前一日原始收盘价)
-    # 优先用 API 原始前收盘价, 回退到 close_right, 最后回退到 raw_close
-    if "_prev_close_raw" in df.columns:
-        if "close_right" in df.columns:
-            prev_raw = pl.when(pl.col("_prev_close_raw").is_not_null()).then(pl.col("_prev_close_raw")).otherwise(pl.col("close_right"))
-        else:
-            prev_raw = pl.col("_prev_close_raw")
-    elif "close_right" in df.columns:
-        prev_raw = pl.col("close_right")
-    else:
-        prev_raw = pl.col("raw_close")
+    # 历史复权因子无法证明当日的除权参考价。缺少行情参考价时，仅采用当日权威限价。
+    reference = pl.col("_prev_close_raw") if "_prev_close_raw" in df.columns else pl.lit(None, dtype=pl.Float64)
+    prev_raw = pl.when(reference.is_finite() & (reference > 0)).then(reference)
     is_risk_warning = pl.col("_is_st") if "_is_st" in df.columns else pl.lit(False)
     trade_date = pl.col("date") if "date" in df.columns else pl.lit(cn_today())
     limit_pct = polars_price_limit_pct(

@@ -14,6 +14,7 @@ from multiprocessing import current_process
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import yaml
 
 from app import secrets_store
@@ -140,39 +141,41 @@ def plugin_dir_of(name: str) -> Path:
     return plugins_dir() / (name or "")
 
 
-def probe_plugin_key(name: str, api_key: str) -> tuple[bool, str]:
+def probe_plugin_key(name: str, api_key: str) -> tuple[bool | None, str]:
     """调用插件的 probe_api_key(key) 探测候选 Key(不落盘)。
 
     约定: 声明了 api_key_env 的插件, 其 entry 模块提供模块级
-    probe_api_key(key) -> (ok, reason)。未声明或未提供 → (False, 原因)。
+    probe_api_key(key) -> (ok, reason)。插件可返回 None 表示验证未完成。
     """
     manifest = plugin_manifest(name)
     if manifest is None:
-        return False, f"插件 '{name}' 不存在"
+        return None, f"插件 '{name}' 不存在"
     if not manifest.get("api_key_env"):
-        return False, f"插件 '{name}' 不支持在界面配置 Key"
+        return None, f"插件 '{name}' 不支持在界面配置 Key"
     entry = str(manifest.get("entry") or "")
     if ":" not in entry:
-        return False, f"插件 '{name}' entry 非法"
+        return None, f"插件 '{name}' entry 非法"
     try:
         if _PLUGIN_STATUS.get(name, {}).get("origin") == "external":
             from . import packages
             if not packages.read_state(name).get("enabled", True):
-                return False, "请先启用插件"
+                return None, "请先启用插件"
             module = packages.import_module(manifest, entry.split(":", 1)[0])
         else:
             module = importlib.import_module(entry.split(":", 1)[0])
     except Exception:  # noqa: BLE001 — do not disclose plugin exception payloads
-        return False, "插件模块加载失败，请检查依赖与兼容范围"
+        return None, "插件模块加载失败，请检查依赖与兼容范围"
     probe = getattr(module, "probe_api_key", None)
     if probe is None:
-        return False, f"插件 '{name}' 未提供 Key 探测"
+        return None, f"插件 '{name}' 未提供 Key 探测"
     try:
         ok, reason = probe(api_key)
-        return bool(ok), (str(reason).replace(api_key, "[已隐藏]")
-                          if _PLUGIN_STATUS.get(name, {}).get("origin") == "external" else str(reason))
+        message = str(reason) if reason is not None else ""
+        if api_key:
+            message = message.replace(api_key, "[已隐藏]")
+        return (None if ok is None else bool(ok)), message
     except Exception:  # noqa: BLE001 — plugin exceptions may contain credentials
-        return False, "Key 探测失败，请检查凭据、网络与接口权限"
+        return None, "Key 探测未完成，请检查数据源依赖与连接"
 
 
 def install_plugin(name: str) -> tuple[bool, str]:
@@ -352,9 +355,43 @@ def minute_config_fingerprint(name: str) -> bytes:
     return hashlib.sha256(json.dumps(config, sort_keys=True, default=str).encode()).digest()
 
 
+def _credential_origin(url: str) -> tuple[str, str, int | None]:
+    try:
+        target = httpx.URL(url)
+    except httpx.InvalidURL:
+        raise ValueError("凭据地址必须是有效的 HTTP(S) 地址") from None
+    if target.scheme not in {"http", "https"} or not target.host or target.userinfo:
+        raise ValueError("凭据地址必须是有效的 HTTP(S) 地址")
+    return target.scheme, target.host, target.port
+
+
+def validate_draft_credentials(config: dict) -> None:
+    """An editor may reuse only the credential binding already installed for this source."""
+    auth = config.get("auth", {})
+    if auth.get("type", "none") == "none" or not auth.get("token_env"):
+        return
+    saved = get_config_dict(config["name"].lower())
+    message = "请先在服务器本地 YAML 中为此数据源配置凭据引用、鉴权方式及目标地址，再重新加载"
+    if not saved:
+        raise ValueError(message)
+    previous = saved["auth"]
+    fields = {"type": "none", "token_env": None}
+    if auth["type"] == "query":
+        fields["param"] = "token"
+    else:
+        fields["header"] = "Authorization"
+    if any(auth.get(key, default) != previous.get(key, default) for key, default in fields.items()):
+        raise ValueError(message)
+    allowed = {_credential_origin(ds["url"]) for ds in saved["datasets"].values()}
+    if any(_credential_origin(ds["url"]) not in allowed for ds in config["datasets"].values()):
+        raise ValueError(message)
+
+
 def create_provider(config: dict) -> GenericHTTPProvider:
     """Build a validated temporary provider without writing or registering it."""
-    parsed = config_from_dict(_sanitize_for_yaml(config))
+    cleaned = _sanitize_for_yaml(config)
+    validate_draft_credentials(cleaned)
+    parsed = config_from_dict(cleaned)
     provider = GenericHTTPProvider(parsed)
     errors = provider.validate()
     if errors:
@@ -436,6 +473,7 @@ def save_config(name: str, config: dict) -> Path:
     if not path.is_relative_to(base.resolve()):
         raise ValueError("invalid data source name: path escape detected")
     cleaned = _sanitize_for_yaml(config)
+    validate_draft_credentials(cleaned)
     # Static request data can contain credentials and is not returned to the settings editor.
     # A profile edit must preserve those values for the same endpoint and HTTP method.
     if path.is_file():

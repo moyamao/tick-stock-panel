@@ -70,12 +70,14 @@ if ($FrontendPort -le 0) { $FrontendPort = if ($env:FRONTEND_PORT) { [int]$env:F
 # 只匹配本仓库的 venv 解释器, 避免误伤其他项目里同名模块 app.main:app 的进程。
 function Stop-ExistingInstance {
     $venvPython = Join-Path $BackendDir '.venv\Scripts\python.exe'
+    $fallbackPython = Join-Path $BackendDir '.uv\.venv\Scripts\python.exe'
     $existing = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
         Where-Object {
             $_.ProcessId -ne $PID -and
             $_.CommandLine -and
             $_.CommandLine -like '*uvicorn*app.main:app*' -and
             ($_.CommandLine -like "*$venvPython*" -or
+             $_.CommandLine -like "*$fallbackPython*" -or
              ($_.CommandLine -like '*.venv\Scripts\python*' -and
               $_.ExecutablePath -like "$BackendDir*"))
         })
@@ -188,30 +190,57 @@ if (-not (Test-Path Env:BACKEND_EXTRAS)) {
     $BackendExtras = Read-DotEnvValue $EnvFile 'BACKEND_EXTRAS'
 }
 
-$BackendExtraArgs = @()
-if (-not [string]::IsNullOrWhiteSpace($BackendExtras)) {
-    foreach ($extra in ($BackendExtras -split '\s+' | Where-Object { $_ })) {
-        $BackendExtraArgs += '--extra', $extra
+$BackendExtraArgs = @($BackendExtras -split '\s+' | Where-Object { $_ })
+Push-Location $BackendDir
+try {
+    $BackendEnv = & uv run --no-project --no-config --python 'cpython>=3.11,<3.15' `
+        python -I (Join-Path $Root 'scripts\dev_backend.py') @BackendExtraArgs
+    if ($LASTEXITCODE -ne 0) {
+        Log-Err 'Backend setup failed. Check uv and standard CPython 3.11 through 3.14.'
+        exit 1
     }
+} finally {
+    Pop-Location
+}
+$BackendPython = Join-Path (Join-Path $BackendDir $BackendEnv) 'Scripts\python.exe'
+
+# Reinstall node_modules when the frontend dependency files change.
+function Get-DepsFingerprint([string]$Label, [string[]]$Files) {
+    $parts = @("label:$Label")
+    foreach ($f in $Files) {
+        if (Test-Path $f) { $parts += (Get-FileHash $f -Algorithm SHA256).Hash } else { $parts += "missing:$f" }
+    }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes(($parts -join "`n"))
+        return ([System.BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '')
+    } finally { $sha.Dispose() }
+}
+function Read-DepsStamp([string]$Path) {
+    if (-not (Test-Path $Path)) { return '' }
+    return ((Get-Content $Path -Raw -ErrorAction SilentlyContinue) -replace '\s', '')
+}
+function Write-DepsStamp([string]$Path, [string]$Value) {
+    # 记不上指纹只影响下次多同步一次, 不能因此中断启动
+    try { Set-Content -Path $Path -Value $Value -Encoding ASCII } catch {}
 }
 
-if (-not (Test-Path (Join-Path $BackendDir '.venv')) -or $BackendExtraArgs.Count) {
-    if ($BackendExtraArgs.Count) {
-        Log-Info "syncing Python deps with extras: $BackendExtras"
-    } else {
-        Log-Info 'first run - installing Python deps (1-2 min)...'
-    }
-    Push-Location $BackendDir
-    try { & uv sync --frozen @BackendExtraArgs } finally { Pop-Location }
-    if ($LASTEXITCODE -ne 0) { Log-Err 'uv sync failed'; exit 1 }
-    Log-Ok 'backend deps installed'
-}
+$ModulesDir    = Join-Path $FrontendDir 'node_modules'
+$FrontendStamp = Join-Path $ModulesDir '.tsp-deps-stamp'
+$FrontendDeps  = @((Join-Path $FrontendDir 'package.json'), (Join-Path $FrontendDir 'pnpm-lock.yaml'))
 
-if (-not (Test-Path (Join-Path $FrontendDir 'node_modules'))) {
-    Log-Info 'first run - installing Node deps...'
+$FrontendSyncReason = ''
+if (-not (Test-Path $ModulesDir)) {
+    $FrontendSyncReason = 'first run - installing Node deps...'
+} elseif ((Get-DepsFingerprint '' $FrontendDeps) -ne (Read-DepsStamp $FrontendStamp)) {
+    $FrontendSyncReason = 'frontend package.json / pnpm-lock.yaml changed since last install (git pull?) - installing Node deps...'
+}
+if ($FrontendSyncReason) {
+    Log-Info $FrontendSyncReason
     Push-Location $FrontendDir
-    try { & pnpm install } finally { Pop-Location }
+    try { & pnpm install --frozen-lockfile } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) { Log-Err 'pnpm install failed'; exit 1 }
+    Write-DepsStamp $FrontendStamp (Get-DepsFingerprint '' $FrontendDeps)
     Log-Ok 'frontend deps installed'
 }
 
@@ -360,7 +389,7 @@ function Read-NewLogLines($path, $prefix, $color) {
 $prevCtrlC = [Console]::TreatControlCAsInput
 try {
     $backendProc = Start-Process `
-        -FilePath (Join-Path $BackendDir '.venv\Scripts\python.exe') `
+        -FilePath $BackendPython `
         -ArgumentList $BackendArgs `
         -WorkingDirectory $BackendDir `
         -RedirectStandardOutput $BackendOutLog `

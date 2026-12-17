@@ -1,31 +1,53 @@
 """Built-in chart formulas and defaults for an unconfigured workspace."""
 
-from app.indicators.chart import ChartIndicator, ChartLibrary, ChartSelection, VolumeCompareSettings
+from datetime import datetime, timedelta
+
+from app.indicators.chart import (
+    ChartIndicator,
+    ChartLibrary,
+    ChartOutput,
+    ChartSelection,
+    VolumeCompareSettings,
+)
+
+
+def _line(key: str, formula: str, color: str, *, label: str | None = None) -> ChartOutput:
+    return ChartOutput(
+        key=key, label=label or key, formula=formula, color=color, color_mode="fixed"
+    )
+
+
+def _rsi(period: int, color: str) -> ChartOutput:
+    gain = f"SMA_FIRST(GAIN,{period},1)"
+    loss = f"SMA_FIRST(LOSS,{period},1)"
+    return _line(f"RSI{period}", f"100-100/(1+{gain}/MAX({loss},0.000000000001))", color)
+
 
 _MA = ChartIndicator(
     id="builtin_ma",
     name="MA",
-    syntax="tdx",
     pane="main",
     format="price",
-    source=(
-        "MA5:IF(BARSCOUNT(C)>=5,MA(C,5),DRAWNULL),COLORA1A1A1;\n"
-        "MA10:IF(BARSCOUNT(C)>=10,MA(C,10),DRAWNULL),COLORF6823B;\n"
-        "MA20:IF(BARSCOUNT(C)>=20,MA(C,20),DRAWNULL),COLOR1673F9;\n"
-        "MA60:IF(BARSCOUNT(C)>=60,MA(C,60),DRAWNULL),COLORF65C8B;"
-    ),
+    outputs=[
+        _line("MA5", "MA(C,5)", "#A1A1A1"),
+        _line("MA10", "MA(C,10)", "#3B82F6"),
+        _line("MA20", "MA(C,20)", "#F97316"),
+        _line("MA60", "MA(C,60)", "#8B5CF6"),
+    ],
 )
 
 _VOLUME = ChartIndicator(
     id="builtin_volume",
     name="成交量",
-    syntax="tdx",
     format="volume",
-    source=(
-        "量:VOL,VOLSTICK;\n"
-        "VOL5:IF(BARSCOUNT(VOL)>=5,MA(VOL,5),DRAWNULL),COLOR15CCFA;\n"
-        "VOL10:IF(BARSCOUNT(VOL)>=10,MA(VOL,10),DRAWNULL),COLORF65C8B;"
-    ),
+    outputs=[
+        ChartOutput(
+            key="VOLBAR", label="量", formula="V", style="volume",
+            color="#C74040", color_mode="candle",
+        ),
+        _line("VOL5", "MA(V,5)", "#FACC15"),
+        _line("VOL10", "MA(V,10)", "#8B5CF6"),
+    ],
 )
 
 BUILTIN_CHART_INDICATORS = (
@@ -33,56 +55,105 @@ BUILTIN_CHART_INDICATORS = (
     ChartIndicator(
         id="builtin_macd",
         name="MACD",
-        syntax="tdx",
         precision=3,
-        source=(
-            "DIF:EMA(C,12)-EMA(C,26),COLOR15CCFA;\n"
-            "DEA:EMA(DIF,9),COLORF65C8B;\n"
-            "MACD:(DIF-DEA)*2,COLORSTICK;"
-        ),
+        outputs=[
+            _line("DIF", "EMA_FIRST(C,12)-EMA_FIRST(C,26)", "#FACC15"),
+            _line("DEA", "EMA_FIRST(DIF,9)", "#8B5CF6"),
+            ChartOutput(
+                key="MACD", label="MACD", formula="(DIF-DEA)*2", style="histogram",
+                color="#C74040", color_mode="sign",
+            ),
+        ],
     ),
     _VOLUME,
     ChartIndicator(
         id="builtin_rsi",
         name="RSI",
-        syntax="tdx",
         precision=1,
-        source=(
-            "LC:=IF(BARSCOUNT(C)=1,C,REF(C,1));\n"
-            "GAIN:=MAX(C-LC,0);\n"
-            "LOSS:=MAX(LC-C,0);\n"
-            "RSI6:100-100/(1+SMA(GAIN,6,1)/MAX(SMA(LOSS,6,1),0.000000000001)),COLOR15CCFA;\n"
-            "RSI14:100-100/(1+SMA(GAIN,14,1)/MAX(SMA(LOSS,14,1),0.000000000001)),COLORF6823B;\n"
-            "RSI24:100-100/(1+SMA(GAIN,24,1)/MAX(SMA(LOSS,24,1),0.000000000001)),COLORF65C8B;"
-        ),
+        outputs=[
+            ChartOutput(key="GAIN", label="上涨额", formula="MAX(C-REF(C,1),0)", hidden=True),
+            ChartOutput(key="LOSS", label="下跌额", formula="MAX(REF(C,1)-C,0)", hidden=True),
+            _rsi(6, "#FACC15"),
+            _rsi(14, "#3B82F6"),
+            _rsi(24, "#8B5CF6"),
+        ],
     ),
     ChartIndicator(
         id="builtin_kdj",
         name="KDJ",
-        syntax="tdx",
         precision=1,
-        source=(
-            "LL:=LLV(L,9);\n"
-            "SPAN9:=HHV(H,9)-LL;\n"
-            "RSV:=IF(BARSCOUNT(C)>=9 AND SPAN9>0,100*(C-LL)/SPAN9,DRAWNULL);\n"
-            "K:SMA(RSV,3,1),COLOR15CCFA;\n"
-            "D:SMA(K,3,1),COLORF6823B;\n"
-            "J:3*K-2*D,COLORF65C8B;"
-        ),
+        outputs=[
+            ChartOutput(
+                key="RSV", label="RSV",
+                formula="100*(C-LLV(L,9))/MAX(HHV(H,9)-LLV(L,9),0)", hidden=True,
+            ),
+            _line("K", "SMA_FIRST(RSV,3,1)", "#FACC15"),
+            _line("D", "SMA_FIRST(K,3,1)", "#3B82F6"),
+            _line("J", "3*K-2*D", "#8B5CF6"),
+        ],
     ),
     ChartIndicator(
         id="builtin_boll",
         name="BOLL",
-        syntax="tdx",
         pane="main",
         format="price",
-        source=(
-            "中轨:IF(BARSCOUNT(C)>=20,MA(C,20),DRAWNULL),COLOR1673F9;\n"
-            "上轨:中轨+2*STD(C,20),COLORDB8BD5;\n"
-            "下轨:中轨-2*STD(C,20),COLOREED322;"
-        ),
+        outputs=[
+            _line("MID", "MA(C,20)", "#F97316", label="中轨"),
+            _line("UPPER", "MID+2*STD(C,20)", "#D58BDB", label="上轨"),
+            _line("LOWER", "MID-2*STD(C,20)", "#22D3EE", label="下轨"),
+        ],
     ),
 )
+
+
+# 已保存的内置指标也可编辑。仅原公式启用分时平价显示，不能按名称或 ID 补值。
+_KDJ = next(d for d in BUILTIN_CHART_INDICATORS if d.id == "builtin_kdj")
+_KDJ_FORMULAS = {
+    _KDJ.id: tuple(o.formula for o in _KDJ.outputs),
+    "preset_kdj": (
+        "(C-LLV(L,N))/(HHV(H,N)-LLV(L,N))*100",
+        "SMA_FIRST(RSV,SMOOTH1,1)",
+        "SMA_FIRST(KVAL,SMOOTH2,1)",
+        "3*KVAL-2*DVAL",
+    ),
+}
+
+
+def intraday_kdj_holds(
+    definition: ChartIndicator, rows: list[dict], outputs: list[dict]
+) -> dict[int, int]:
+    """仅标记可见分时点沿用的读数下标。原始空值不参与 K、D 递推。"""
+    formulas = _KDJ_FORMULAS.get(definition.id)
+    if (
+        not formulas
+        or definition.syntax != "expression"
+        or tuple(o.formula for o in definition.outputs) != formulas
+        or not definition.outputs[0].hidden
+    ):
+        return {}
+
+    held: dict[int, int] = {}
+    last: int | None = None
+    for i, rsv in enumerate(outputs[0]["values"]):
+        if rsv is not None:
+            last = i
+            continue
+        if last is None:
+            continue
+        # 从完整窗口开始，逐分钟排除缺价、缺分钟和跨日，剩余的空 RSV 才是零振幅。
+        prev, curr = rows[i - 1], rows[i]
+        before, now = prev["time"], curr["time"]
+        lunch = before[11:16] == "11:30" and now[11:16] in ("13:00", "13:01")
+        gap = datetime.fromisoformat(now) - datetime.fromisoformat(before)
+        if (
+            before[:10] != now[:10]
+            or (not lunch and gap != timedelta(minutes=1))
+            or not (curr["high"] == curr["low"] == curr["close"] == prev["close"])
+        ):
+            last = None
+            continue
+        held[i] = last
+    return held
 
 
 def default_chart_library() -> ChartLibrary:

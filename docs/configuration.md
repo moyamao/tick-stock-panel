@@ -35,7 +35,7 @@ TickFlow 是内置默认数据源;同时支持插件化接入第三方数据源(
 
 ### 全量分钟 (full_minute)
 
-「全量分钟」是一项**独立能力**(能力键 `full_minute`,探测名 `intraday.universe`),与其他能力同样**可路由**:盘中把全市场当日 1 分钟 K 持续增量落盘到本地 `data/kline_minute/` 当日分区,分钟策略(`minute_filter`)与分时视图即可读到新鲜数据。接入方式二选一:
+「全量分钟」是一项可路由的独立能力，能力键为 `full_minute`，探测名为 `intraday.universe`。分钟策略（`minute_filter`）和分时视图会读取当日最新的分钟 K，包括尚未落盘的增量。接入方式有两种。
 
 - **TickFlow Expert**:配置 Expert 档 Key,零配置即用(修复轮 `intraday.batch` + 稳态 `intraday.universe` 单请求增量)
 - **插件/自定义源**:声明 `full_minute` 数据集并在 **设置 → 数据源 → 全量分钟** 路由到该源 — Python 插件实现 `get_intraday_batch`(必需)/`get_intraday_latest`(可选,未实现自动降级仅修复轮、节奏下限 60s);YAML 声明式源数据集配置与 `minute` 同形(仅修复轮语义)。契约细节见 [plugin-development.md](./plugin-development.md) 与 [custom-data-source.md](./custom-data-source.md)
@@ -47,6 +47,10 @@ TickFlow 是内置默认数据源;同时支持插件化接入第三方数据源(
 3. 冷启动(如 10 点才开服务)自动触发**全天修复轮**,一次批量补齐 9:30 起的全部缺口;稳态走**增量轮**(默认 6 秒一轮,可配 3–120 秒),幂等合并滚出全天
 4. 与盘后分钟同步写同一分区(`unique(symbol, datetime)` 幂等合并),互不冲突
 
+盘中日 K、指标和全量分钟先更新内存，每 60 秒写盘一次。午休、收盘、手动刷新和正常退出时会主动落盘。精确回测读取已落盘的分区。
+
+连续竞价期间，每轮有效行情都会评估全市场策略、限定标的策略和价格告警。集合竞价监控窗口内只评估策略规则。策略评估随行情更新，独立于写盘周期。重复通知仍按各条规则的冷却时间去重。
+
 说明:标的池为 A 股股票(CN_Equity_A),ETF 不在内(分时走批量补拉路径);覆盖滞后超阈值或连续空轮会自动再跑修复轮自愈。
 
 ---
@@ -56,6 +60,8 @@ TickFlow 是内置默认数据源;同时支持插件化接入第三方数据源(
 用于工作台问答、策略生成、个股分析和复盘。可在「设置 → AI 设置」选择模型服务、测试连接并保存。API 模式填写地址、模型和所需 Key。Codex CLI 模式使用服务所在环境可执行且已登录的 CLI。
 
 **Modelflare** 是「自定义」后的第一个预设。选择后填入 `https://modelflare.dev/v1`，采用 Chat Completions，并以 `gpt-5.6-sol` 为示例模型。填入支持该模型的 Modelflare API Key，测试连接后保存。模型可按 Key 所在分组修改。[Modelflare 快速开始](https://docs.modelflare.dev/zh/quickstart/)
+
+**OpenDesign Go** 作为可选预设提供 OpenAI Chat Completions 兼容接口，选择后自动预置 `https://amr-link.open-design.ai/v1` 与默认示例模型 `deepseek-v4.1-flash`（可按账号可用模型修改）。在 [OpenDesign Go](https://go.open-design.ai/) 订阅并参考 [OpenDesign Cloud API 文档](https://open-design.ai/help/cloud-api/) 创建工作区 API Key 后填入测试并保存即可。
 
 ```ini
 AI_PROVIDER=openai_compat              # openai_compat | ollama
@@ -81,7 +87,7 @@ AI_DAILY_TOKEN_BUDGET=500000           # 每日 token 预算上限
 ## 服务
 
 ```ini
-HOST=0.0.0.0          # 开发服务监听地址 / Docker 主机绑定地址
+HOST=127.0.0.1        # Docker 默认仅发布到本机；预置密码后可改为 0.0.0.0 共享
 PORT=3018             # 开发后端端口 / Docker 主机映射端口
 LOG_LEVEL=INFO        # DEBUG | INFO | WARNING | ERROR
 ```
@@ -124,7 +130,7 @@ DATA_DIR=./data       # Parquet / DuckDB 数据存储目录
 AUTH_PASSWORD='你的密码'  # 至少 6 位;仅首次生效,已设过则不覆盖
 ```
 
-面板首次设置访问密码时,出于安全考虑**仅允许本机或内网访问**(防公网陌生人抢先设置锁死面板)。公网服务器部署可通过此环境变量预置首个密码。
+浏览器首次设密仅允许服务器本机回环地址。Docker、局域网或公网服务器部署可通过此环境变量预置首个密码。
 密码建议使用单引号包裹，Docker 启动时会把整个原始 `.env` 只读挂载到容器内 `/app/.env`，兼容已有的未加引号配置。容器可以读取其中的密钥但不能修改该文件，请保持主机文件权限为 `600` 并仅运行可信镜像。
 
 详细步骤、SSH 转发方案、重置密码方法见 [deployment.md → 访问密码设置](./deployment.md#访问密码设置公网部署必读)。
@@ -137,9 +143,11 @@ AUTH_PASSWORD='你的密码'  # 至少 6 位;仅首次生效,已设过则不覆�
 API_TOKEN_LOCAL_ONLY=1   # 默认;设为 0 显式放开公网 Token 调用
 ```
 
-API Token 通道(开放接口 / MCP / SSE 票据签发)默认只接受**本机与内网**(`127.0.0.1`、`::1`、`10.x`、`172.16-31.x`、`192.168.x`)请求,公网来源一律 403。本地二次开发的页面、脚本与 MCP 客户端不受影响;门禁在验签之前拦截,公网探测者无法借 401/403 差异探测 Token 有效性,被拦请求也不消耗限流额度。
+普通 API Token 通道（开放接口和 SSE 票据签发）默认只接受**本机与内网**（`127.0.0.1`、`::1`、`10.x`、`172.16-31.x`、`192.168.x`）请求。公网请求在验签前返回 403，不消耗限流额度。
 
-远程调用请任选其一:
+**MCP 专用令牌始终限本机直连**。`API_TOKEN_LOCAL_ONLY=0` 也不会放开。部署反向代理时，请保留转发标记或在代理处拦截专用令牌。容器和客户端要求见 [MCP 本机访问边界](../mcp-server/README.md#本机访问边界)。
+
+普通 API 令牌可通过以下方式远程调用。
 
 - **SSH 隧道**(推荐,与[访问密码设置](./deploy-password.md#方式二ssh-端口转发)的方式二相同):`ssh -L 3018:127.0.0.1:3018 用户名@服务器IP`,客户端即以本机身份访问;
 - **显式放开**:设 `API_TOKEN_LOCAL_ONLY=0` 并重启。
@@ -155,6 +163,12 @@ BACKEND_EXTRAS=             # 留空默认;legacy-cpu 兼容老 CPU
 ```
 
 老 CPU 缺少 AVX2/FMA 时设为 `legacy-cpu`，Polars 使用 `rtcompat` 运行时。Tivelo 回测引擎已经是默认依赖，旧脚本里的 `backtest` extra 仍可读取。Docker 构建和 `./dev.sh` / `.\dev.ps1` 都会读取此值并同步依赖。详见 [deployment.md → 老 CPU 兼容](./deployment.md#老-cpu-兼容avx2fma-缺失)。
+
+---
+
+## 动态复权回测线程数
+
+`BACKTEST_DYNAMIC_POLARS_THREADS` 可设置普通动态复权回测独立工作进程的 Polars 线程数。默认 `0`，沿用 Polars 的线程设置。
 
 ---
 

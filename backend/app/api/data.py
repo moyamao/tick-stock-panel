@@ -128,9 +128,9 @@ def scan_integrity(body: IntegrityScanIn, request: Request) -> dict:
 @router.post("/integrity/repair")
 def repair_integrity(body: IntegrityRepairIn, request: Request) -> dict:
     from app.data_providers import custom
+    from app.data_providers.capability_set import Cap
     from app.services import preferences
     from app.services.integrity_check import latest_report, run_repair
-    from app.tickflow.capabilities import Cap
 
     state = request.app.state
     report = latest_report(state.repo.store.data_dir)
@@ -488,7 +488,7 @@ def _safe_aggregate_financials(repo) -> dict | None:
         if path.exists():
             try:
                 import polars as pl
-                df = pl.read_parquet(path, columns=["symbol"])
+                df = pl.read_parquet(path, glob=False, columns=["symbol"])
                 rows = len(df)
                 symbols = df["symbol"].n_unique() if not df.is_empty() else 0
                 tables_info[table] = {"rows": rows, "symbols": symbols}
@@ -779,6 +779,8 @@ def _clear_data_impl(request: Request):
     # 先 clear_cache 无条件清空内存 (refresh_cache 在磁盘无数据时会提前 return,
     # 导致 _enriched_cache 等旧数据残留 —— 清数据后看板仍显示旧数据的根因),
     # 再 refresh_cache 尝试重载 (磁盘有数据则重建缓存)。
+    with repo._write_lock:
+        repo.invalidate_live_minute_cache()
     repo.clear_cache()
     repo.refresh_cache()
 

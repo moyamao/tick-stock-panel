@@ -234,7 +234,7 @@ def _pid_alive(pid: int) -> bool:
         # Windows 的 os.kill 没有 POSIX 探测语义: 除 CTRL_C/CTRL_BREAK 外
         # 任何信号值 (含 0) 都是 TerminateProcess 无条件杀进程。存活探测
         # 必须用 OpenProcess + GetExitCodeProcess, 否则单实例检查会误杀
-        # 正在运行的实例 (例如探测子进程重启自身时)。
+        # 正在运行的实例。
         import ctypes
 
         STILL_ACTIVE = 259
@@ -419,13 +419,6 @@ def main() -> int:
     # 放在 basicConfig 之后 (它先建好 root logger 的格式), 这里只追加 handler。
     _setup_logging()
 
-    # TdxQuant 探测 worker 哨兵 (见 probe.run): 打包版以「重执行自身 + 哨兵」
-    # 拉起独立探测进程, 必须先于单实例锁/后端/窗口等任何桌面启动动作分发。
-    if os.environ.get("TDX_PROBE_WORKER") == "1":
-        from app.plugins.tdxquant.probe import run_worker
-
-        return run_worker()
-
     instance_acquired = False
     listener = None
     try:
@@ -503,15 +496,17 @@ def main() -> int:
 
 if __name__ == "__main__":
     import multiprocessing
+    import sqlite3
 
     if getattr(sys, "frozen", False):
         from app.desktop_engines.launcher import launch
 
         try:
             sys.exit(launch(main))
-        except (OSError, RuntimeError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             if len(sys.argv) == 1:
                 _show_crash("TSP 引擎启动失败", f"{exc}\n\n可使用 TSP --engine status 检查当前组合。")
+                sys.exit(1)
             raise
     multiprocessing.freeze_support()
     sys.exit(main())
