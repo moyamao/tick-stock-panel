@@ -125,7 +125,8 @@ function KpiWidget({ ctx }: { ctx: WidgetCtx }) {
   const amountSub = medianAmount > 0
     ? `均额 ${fmtBigNum(data.amount.avg)} · 中位 ${fmtBigNum(medianAmount)}${amountRatio > 0 ? ` · ${amountRatio.toFixed(1)}×` : ''}`
     : `均额 ${fmtBigNum(data.amount.avg)}`
-  // 量能水位: 与近一年日均对比, 单看绝对额无法判断今天算放量还是缩量。
+  // 量能水位: 与近 63 个交易日（一个季度）对比。窗口取季度而非一年: 量能中枢
+  // 大约一个季度漂移一次, 一年基准会被上一轮高量环境锚住, 变成「永远缩量」。
   // 盘中累计未完成, 后端按日内 U 型累积曲线折算成全天等效额
   // (不能用「已过分钟/240」线性: A股早盘 30 分钟就成交全天 33%, 线性会高估数倍)。
   const base = data.amount.baseline
@@ -151,22 +152,26 @@ function KpiWidget({ ctx }: { ctx: WidgetCtx }) {
         + `中位 ${fmtBigNum(same!.base_median)}（P25 ${fmtBigNum(same!.base_p25)} / P75 ${fmtBigNum(same!.base_p75)}）`
       : '',
     sameOk
-      ? `当前为同期中位的 ${same!.ratio!.toFixed(2)}×，处于历史同期 ${same!.percentile!.toFixed(0)}% 分位`
+      ? `当前为同期中位的 ${same!.ratio!.toFixed(2)}×，处于近 ${same!.n_days ?? '—'} 个交易日同期 ${same!.percentile!.toFixed(0)}% 分位`
         + (same!.position === 'below_p25' ? '（低于 P25，明显缩量）'
           : same!.position === 'above_p75' ? '（高于 P75，明显放量）'
             : '（处于常态区间）')
       : '',
-    base?.days && !sameOk
-      ? `近一年日均 ${fmtBigNum(base.avg)}（${base.days} 个交易日：${base.start} ~ ${base.end}）`
+    base?.days
+      ? `基准窗口 ${base.days} 个交易日（约一个季度）：${base.start} ~ ${base.end}`
       : '',
     vsAvgPct != null && !sameOk
-      ? `较日均 ${vsAvgPct >= 0 ? '+' : ''}${vsAvgPct.toFixed(1)}%`
-        + (base?.percentile != null ? `，处于近一年 ${base.percentile.toFixed(0)}% 分位` : '')
+      ? `较季度日均 ${vsAvgPct >= 0 ? '+' : ''}${vsAvgPct.toFixed(1)}%`
+        + (base?.percentile != null ? `，处于近 ${base.days} 个交易日 ${base.percentile.toFixed(0)}% 分位` : '')
+      : '',
+    base?.percentile_1y != null
+      ? `近 ${base.long_days ?? 250} 个交易日（一年）分位 ${base.percentile_1y.toFixed(0)}%`
+        + '：判断「是不是近一年级别的地量/天量」，与上面的季度倍数分开看'
       : '',
     base?.intraday && paceNote ? `盘中：${paceNote}` : '',
     base?.intraday && paceShare != null && paceReliable
       ? `全天预估 ${fmtBigNum(base.paced_amount)}`
-        + (vsAvgPct != null ? `（较日均 ${vsAvgPct >= 0 ? '+' : ''}${vsAvgPct.toFixed(0)}%）` : '')
+        + (vsAvgPct != null ? `（较季度日均 ${vsAvgPct >= 0 ? '+' : ''}${vsAvgPct.toFixed(0)}%）` : '')
         + `：按近 ${base.n_days ?? ''} 个交易日的日内分布，${Math.round(base.elapsed_minutes ?? 0)} 分钟时`
         + `通常已成交全天的 ${(paceShare * 100).toFixed(1)}%`
         + `（曲线 ${base.window_start ?? '—'} ~ ${base.window_end ?? '—'}）`

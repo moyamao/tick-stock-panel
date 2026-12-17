@@ -170,6 +170,15 @@ export function AlertToastContainer() {
                 <span className={cn('shrink-0 rounded px-1 py-px text-[9px] font-medium', badge.cls)}>
                   {badge.label}
                 </span>
+                {ev.tier && ev.tier !== '普通' && (
+                  <span
+                    title={ev.tags?.join(' · ') ?? ''}
+                    className={cn('shrink-0 rounded px-1 py-px text-[9px] font-semibold',
+                      ev.tier === '强+' ? 'bg-danger/20 text-danger' : 'bg-warning/20 text-warning')}
+                  >
+                    {ev.tier}
+                  </span>
+                )}
                 {ev.symbol && <span className="font-mono text-xs font-medium text-foreground shrink-0">{ev.symbol}</span>}
                 {ev.name && <span className="text-xs text-secondary truncate flex-1">{ev.name}</span>}
                 {ev.change_pct != null && (

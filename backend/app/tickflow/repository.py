@@ -2950,7 +2950,12 @@ class KlineRepository:
         self.flush_live_daily_asset("stock", df)
 
     def flush_live_daily_asset(self, asset_type: str, df: pl.DataFrame) -> None:
-        """覆写当天指定资产日K分区 (实时行情落盘, 非merge)。"""
+        """覆写当天指定资产日K分区 (实时行情落盘, 非merge)。
+
+        已定稿的行不覆盖: quote_ts 为 null 表示该 (symbol, date) 已由日K源
+        在收盘后写入官方值, 快照 (含盘后手动刷新的旧价) 只会把它降级成
+        「盘中快照」, 让那一天在下一次完整性扫描里被反复重拉。
+        """
         if df.is_empty() or "date" not in df.columns:
             return
         table = {
@@ -2965,10 +2970,32 @@ class KlineRepository:
         ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
         out = base / f"date={ds}" / "part.parquet"
         out.parent.mkdir(parents=True, exist_ok=True)
+        df = self._merge_settled_rows(out, df)
+        if df.is_empty():
+            return
         # 覆写语义: 排序在锁外, 锁内只做原子替换。
         df_sorted = df.sort(["symbol", "date"])
         with self._write_lock:
             self._atomic_write_parquet(df_sorted, out)
+
+    @staticmethod
+    def _merge_settled_rows(out: Path, df: pl.DataFrame) -> pl.DataFrame:
+        """分区里已有的官方定稿行 (quote_ts=null) 原样保留, 快照只补其余 symbol。"""
+        if not out.exists():
+            return df
+        try:
+            existing = pl.read_parquet(out)
+        except Exception:  # noqa: BLE001 - 损坏/半写分区交给上层重写
+            return df
+        if "quote_ts" in existing.columns:
+            settled = existing.filter(pl.col("quote_ts").is_null())
+        else:
+            # 无 quote_ts 列 = 全部由日K源落盘 (老分区/官方历史), 一律视为定稿
+            settled = existing
+        if settled.is_empty():
+            return df
+        fresh = df.filter(~pl.col("symbol").is_in(settled["symbol"].unique().to_list()))
+        return pl.concat([settled, fresh], how="diagonal_relaxed")
 
     def flush_live_enriched(self, df: pl.DataFrame) -> None:
         """覆写当天 kline_daily_enriched 分区 (实时 enriched 落盘, 非merge)。

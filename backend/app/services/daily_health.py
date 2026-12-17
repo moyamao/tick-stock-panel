@@ -131,6 +131,52 @@ def mark_enriched_ready(root: Path, asset_type: str, *, start: date, symbols: li
         _save(root, old, entries)
 
 
+def reconcile(root: Path, *, assets: list[str] | None = None) -> list[str]:
+    """解除「数据已修好、状态没清」的残留阻塞, 返回被清除的 `资产:日期` 列表。
+
+    2026-12-01 实证: 盘中落盘的日K被判成快照并登记, 收盘后的权威数据已经覆盖
+    分区, 但修补在重算阶段中断, 流程走不到 complete(); 次日 assert_usable 让全站
+    计算停摆, 而且每次启动都会重跑同一个失败的修补。这里逐 (资产, 日期) 复检
+    磁盘: 原始日K分区没有缺陷、且 enriched 分区非空 → 直接解除阻塞。
+
+    只复核状态文件里已经登记过的日期 (通常几条到几十条), 供盘后收尾与启动自检
+    调用, 不进行情热路径。复检通过不等于 enriched 已是最新版本 —— 紧随其后的
+    盘后管道会重算并覆盖分区, 这里只负责把「卡死」还原成「可计算」。
+    """
+    from app.services import data_integrity
+    from app.tickflow.repository import daily_dirname, enriched_dirname
+
+    root = Path(root)
+    pending = sorted({
+        (entry["asset_type"], entry["day"])
+        for entry in snapshot(root)["entries"]
+        if assets is None or entry["asset_type"] in assets
+    })
+    cleared: list[str] = []
+    for asset, day_text in pending:
+        day = date.fromisoformat(day_text)
+        if data_integrity.inspect_daily_partition(root, daily_dirname(asset), day) is not None:
+            continue
+        if not _enriched_ready(root / enriched_dirname(asset) / f"date={day_text}"):
+            continue
+        complete(root, asset, start=day, symbols=None, days={day})
+        cleared.append(f"{asset}:{day_text}")
+    return cleared
+
+
+def _enriched_ready(part: Path) -> bool:
+    """分区存在且有行; 只读 parquet 元数据, 不物化数据。"""
+    files = sorted(part.glob("*.parquet"))
+    if not files:
+        return False
+    try:
+        import pyarrow.parquet as pq
+
+        return sum(pq.ParquetFile(path).metadata.num_rows for path in files) > 0
+    except Exception:  # noqa: BLE001 — 文件损坏按「未就绪」处理, 交给修补流程
+        return False
+
+
 def clear_assets(root: Path, assets: set[str]) -> None:
     """仅随明确的清除数据操作清理对应状态。"""
     with _LOCK:

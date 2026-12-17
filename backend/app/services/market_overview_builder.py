@@ -473,7 +473,9 @@ def build_market_overview(
     median_amount = sorted(amounts)[len(amounts) // 2] if amounts else 0
     amount_concentration = avg_amount / median_amount if median_amount else 0
 
-    # 与近一年日均对比: 单看绝对额没有参照, 需要历史基准才能判断量能水位。
+    # 与近 63 个交易日（一个季度）的基准对比: 单看绝对额没有参照, 需要历史基准
+    # 才能判断量能水位。窗口取季度而非一年 —— 一年窗口会被上一轮高量中枢锚住,
+    # 变成「永远缩量」(详见 turnover_baseline 模块 docstring)。
     # 盘中当日累计尚未完成, 传入当前时刻由 U 型曲线折算成全天等效额
     # (不能用「已过分钟/240」线性折算: 早盘 30 分钟就占全天 33%, 线性会高估数倍)。
     try:

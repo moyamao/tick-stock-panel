@@ -703,6 +703,11 @@ class FuyaoProvider:
                 try:
                     grouped = client.historical_kline_batch(batch, start, chunk_end)
                 except FuyaoError as err:
+                    if err.rate_limited:
+                        # 配额耗尽/限速时逐只回退也必然失败, 而且 5580 只 × 0.12s
+                        # 会把限流窗口拖到十几分钟、全部落空, 期间还占着管道跑不了
+                        # 别的分支。直接上抛, 交给上层按退避重试。
+                        raise ProviderRequestError(f"扶摇日K配额受限, 本轮中止: {err}") from err
                     logger.warning("扶摇批量日K不可用,回退单标的接口 (%d 只): %s", len(batch), err)
                     grouped = {}
                 time.sleep(_HIST_INTERVAL_S)
@@ -713,6 +718,10 @@ class FuyaoProvider:
                         try:
                             bars = client.historical_kline(symbol, start, chunk_end, adjust="none")
                         except FuyaoError as err:
+                            if err.rate_limited:
+                                raise ProviderRequestError(
+                                    f"扶摇日K配额受限, 本轮中止: {err}"
+                                ) from err
                             if isinstance(err, FuyaoUnknownSymbolError) and err.symbol == symbol:
                                 unknown_symbols.add(symbol)
                                 logger.warning("扶摇历史日K未覆盖 %s,本轮跳过并保留本地历史", symbol)

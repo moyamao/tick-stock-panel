@@ -36,7 +36,7 @@ from app.data_providers.minute_normalizer import (
 from app.data_providers.minute_stream import iter_minute_frames
 from app.indicators.pipeline import filter_halt_days
 from app.market_time import CN_TZ, cn_now, cn_today
-from app.parquet import scan_daily_parquet
+from app.parquet import scan_daily_partitioned
 from app.services import minute_adjust, preferences
 from app.services.shared_work import SharedWork, WorkBusyError
 from app.tickflow.capabilities import Cap, CapabilitySet
@@ -54,6 +54,37 @@ logger = logging.getLogger(__name__)
 
 _single_minute_work = SharedWork("minute.single", max_pending=128, max_entries=512,
                                max_bytes=16 * 1024 * 1024, size_of=lambda frame: frame.estimated_size())
+
+# A 股收盘时刻: 当天日K在此时刻之前由日K源返回的, 一律视为盘中残bar。
+_MARKET_CLOSE = clock_time(15, 0)
+
+
+def _mark_premature_today(df: pl.DataFrame) -> pl.DataFrame:
+    """把收盘前拿到的「当天」日K标记成快照 (quote_ts=now), 不当作官方定稿。
+
+    日K源(fuyao 等)在盘中也会返回当天的半成品 bar: 缺 quote_ts 就会以
+    「官方历史」口径落盘, 而实时快照 (flush_live_daily) 只覆盖当天分区、
+    且 data_integrity 凭 quote_ts 为 null 认定该日已定稿 —— 结果是盘中
+    一次按需/手动日K同步就能把当天收盘价永久冻在那一刻。
+    收盘后再拉到的当天行才是定稿, 保持 quote_ts=null。
+    """
+    if df.is_empty() or "date" not in df.columns:
+        return df
+    now = cn_now()
+    if now.time() >= _MARKET_CLOSE:
+        return df
+    today = cn_today()
+    if not (df["date"] == today).any():
+        return df
+    ts = int(now.timestamp() * 1000)
+    if "quote_ts" not in df.columns:
+        df = df.with_columns(pl.lit(None, dtype=pl.Int64).alias("quote_ts"))
+    return df.with_columns(
+        pl.when(pl.col("date") == today)
+        .then(pl.lit(ts, dtype=pl.Int64))
+        .otherwise(pl.col("quote_ts"))
+        .alias("quote_ts")
+    )
 
 
 def _log_cap_unavailable(cap_id: str, action: str) -> None:
@@ -419,7 +450,7 @@ def sync_and_persist_daily_batch(
                 return _finalize(0)
             if "symbol" in df.columns:
                 seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
-            repo.append_daily(df)
+            repo.append_daily(_mark_premature_today(df))
             d = repo.store.data_dir.as_posix()
             repo.refresh_view("kline_daily", f"{d}/kline_daily/**/*.parquet")
             return _finalize(df.height)
@@ -447,7 +478,7 @@ def sync_and_persist_daily_batch(
     if df.is_empty():
         return _finalize(0)
 
-    repo.append_daily(df)
+    repo.append_daily(_mark_premature_today(df))
 
     d = repo.store.data_dir.as_posix()
     repo.refresh_view("kline_daily", f"{d}/kline_daily/**/*.parquet")
@@ -487,12 +518,19 @@ def _persist_daily_chunks(chunks, repo: KlineRepository) -> int:
             for incoming in incoming_month.partition_by("date"):
                 dt = incoming["date"][0]
                 ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
+                # 收盘前拿到的当天行是盘中残bar: 先标快照, 再与存量合并,
+                # 免得覆盖掉分区里已有的官方行或被当成定稿。
+                incoming = _mark_premature_today(incoming)
                 target_dir = repo.store.data_dir / "kline_daily" / f"date={ds}"
                 existing = sorted(target_dir.glob("*.parquet"))
                 if existing:
                     # 当天分区可能混有实时快照的 quote_ts 列，按存储 schema 合并。
-                    base = scan_daily_parquet(existing).collect(engine="streaming")
+                    # 也可能混有 part-hist-N 旧分片 (无 date 列): 必须按 date= 目录名
+                    # 补日期, 否则这些行会以 null 日期流回 append_daily, 在库
+                    # 里生成 date=None 的脏分区。
+                    base = scan_daily_partitioned(existing).collect(engine="streaming")
                     incoming = pl.concat([base, incoming], how="diagonal_relaxed")
+                incoming = incoming.filter(pl.col("date").is_not_null())
                 merged = incoming.unique(subset=["symbol", "date"], keep="last")
                 repo.append_daily(merged)
                 for part in target_dir.glob("part-stream-*.parquet"):

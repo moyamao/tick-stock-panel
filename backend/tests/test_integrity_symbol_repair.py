@@ -1,6 +1,7 @@
 """#514 — symbol 级判坏 / 定向修复 / 后置校验 / 自动修复退避。"""
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -287,3 +288,74 @@ def test_gate_message_mentions_backoff(tmp_path, monkeypatch):
         # gate 的行为: launch 返回 (None, False) 且退避中 → 409 手动修正指引
         # (此处直接验证退避查询; 端点级 409 由 settings 端到端覆盖)
     assert not created
+
+
+# ── 限流类失败: 短冷却 + 自动重试 ────────────────────────────────────
+def test_rate_limit_backoff_is_short_not_six_hours(tmp_path):
+    """配额/限流失败只冷却 20 分钟, 不能沿用 6 小时。
+
+    2026-12-11 实证: 05:40 启动自检撞扶摇配额耗尽 (code=4001 quota exceeded),
+    6 小时退避让 05:40~09:40 全站计算停摆 (assert_usable 抛 DailyIntegrityError),
+    而 09:40 配额恢复后同一个修补 34 秒就跑完了 —— 这个窗口纯属白等。
+    """
+    day = date(2026, 12, 10)
+    data_integrity._record_repair_attempt(tmp_path, day, kind="rate_limited")
+    remaining = data_integrity.repair_backoff_remaining_s(tmp_path, day)
+    assert 0 < remaining <= data_integrity._RATE_LIMIT_BACKOFF_S
+    assert remaining < data_integrity.INTEGRITY_REPAIR_BACKOFF_S
+
+    # 非限流失败仍按 6 小时
+    other = date(2026, 12, 9)
+    data_integrity._record_repair_attempt(tmp_path, other, kind="failed")
+    long_remaining = data_integrity.repair_backoff_remaining_s(tmp_path, other)
+    assert long_remaining > data_integrity._RATE_LIMIT_BACKOFF_S
+
+
+def test_rate_limited_failure_schedules_retry_and_success_clears(tmp_path, monkeypatch):
+    """限流失败要自己排下一次; 成功后清账, 下次故障重新从 0 计数。"""
+    day = date(2026, 12, 10)
+    state = _fake_app_state(tmp_path)
+    scheduled: list[float] = []
+    monkeypatch.setattr(
+        data_integrity, "_schedule_integrity_retry",
+        lambda app_state, delay_s: scheduled.append(delay_s),
+    )
+    quota_error = RuntimeError("扶摇日K配额受限, 本轮中止: HTTP 429")
+    data_integrity._settle_repair_attempt(tmp_path, day, state, False, quota_error)
+    assert len(scheduled) == 1 and scheduled[0] >= data_integrity._RATE_LIMIT_BACKOFF_S
+    assert data_integrity.repair_backoff_remaining_s(tmp_path, day) > 0
+
+    # 重试成功后清账: 冷却归零, 计数清零
+    data_integrity._settle_repair_attempt(tmp_path, day, state, True, None)
+    assert data_integrity.repair_backoff_remaining_s(tmp_path, day) == 0.0
+    payload = json.loads((tmp_path / ".integrity_repair_backoff.json").read_text())
+    assert payload["attempts"] == {} and payload["kind"] == {}
+
+
+def test_rate_limit_retry_stops_after_max_attempts(tmp_path, monkeypatch):
+    """达不到成功就不要无限打点: 超过上限后停止重试并提示手动修正。"""
+    day = date(2026, 12, 10)
+    state = _fake_app_state(tmp_path)
+    scheduled: list[float] = []
+    monkeypatch.setattr(
+        data_integrity, "_schedule_integrity_retry",
+        lambda app_state, delay_s: scheduled.append(delay_s),
+    )
+    quota_error = RuntimeError("扶摇日K配额受限, 本轮中止: HTTP 429")
+    for _ in range(data_integrity._RATE_LIMIT_MAX_RETRIES + 2):
+        data_integrity._settle_repair_attempt(tmp_path, day, state, False, quota_error)
+    assert len(scheduled) == data_integrity._RATE_LIMIT_MAX_RETRIES
+
+
+def test_non_rate_limit_failure_does_not_auto_retry(tmp_path, monkeypatch):
+    """非限流失败不排重试 (沿用 6 小时冷却, 避免对确定性故障反复打点)。"""
+    scheduled: list[float] = []
+    monkeypatch.setattr(
+        data_integrity, "_schedule_integrity_retry",
+        lambda app_state, delay_s: scheduled.append(delay_s),
+    )
+    data_integrity._settle_repair_attempt(
+        tmp_path, date(2026, 12, 10), _fake_app_state(tmp_path), False,
+        ValueError("日K分区结构异常"),
+    )
+    assert scheduled == []

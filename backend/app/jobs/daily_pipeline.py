@@ -1398,6 +1398,29 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         replace_existing=True,
     )
 
+    # 兜底自检 (盘后 16:45 / 盘前 08:45): 盘后管道失败时没有第二个人写当天日K。
+    # 2026-12-10 实证: 15:35 管道因数据源 429 失败, 当天分区留下「盘中快照」,
+    # 而修它的启动自检只在服务重启时才跑 —— 不重启就永远错着, 次日才被撞见。
+    # 这两次自检不依赖重启, 发现快照/缺口即走自动修补; 修补若撞限流,
+    # data_integrity 按 20 分钟短冷却自行重试, 不会把整个交易日锁死。
+    def _integrity_sweep() -> None:
+        try:
+            from app.services.data_integrity import boot_integrity_check
+
+            boot_integrity_check(_get_app_state())
+        except Exception:  # noqa: BLE001 — 兜底自检失败不得影响调度器其余任务
+            logger.exception("scheduled integrity sweep failed")
+
+    for _hh, _mm in ((16, 45), (8, 45)):
+        scheduler.add_job(
+            _integrity_sweep,
+            trigger=CronTrigger(day_of_week="mon-fri", hour=_hh, minute=_mm,
+                                timezone="Asia/Shanghai"),
+            id=f"integrity_sweep_{_hh:02d}{_mm:02d}",
+            misfire_grace_time=1800,
+            replace_existing=True,
+        )
+
     # 盘后: 五档盘口 sealed 定版(时间由偏好决定, 默认15:02, 范围15:01~18:00)
     depth_sched = preferences.get_depth_finalize_time()
 

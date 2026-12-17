@@ -340,8 +340,11 @@ function BreadthCard({ breadth, activity }: {
 /** 成交量对比 —— 对应 A 股看板的「量能水位」。
  *
  * 美股拿不到免费的全市场成交额汇总, 只能用三大指数的成分股成交股数合计。
- * ratio 是「今日累计 ÷ 近20日均量」, 盘中必然小于 1, 所以后端另给 pace_ratio
- * (按已过时段还原的节奏倍数) —— 看量能要看 pace, ratio 只说明「走了多少」。
+ * ratio 是「今日累计 ÷ 近 63 个交易日中位量」(窗口与统计量都与 A 股统一),
+ * 盘中必然小于 1, 所以后端另给 pace_ratio —— 分母是「该时点的历史典型累计占比」
+ * (us_intraday_curve), 不是线性的时间进度: 美股开盘第一分钟就占全天 20~36%,
+ * 线性折算会在早盘把三个指数拉出 2 倍差距 (2026-12-04 实测 1.63 / 2.72 / 3.29)。
+ * 曲线要逐日积累, 未建成时 pace_ratio 为 null, 这里退回只显示 ratio(累计) 。
  */
 function VolumeCard({ stats, compact = false }: {
   stats: UsOverview['volume_stats']
@@ -356,6 +359,9 @@ function VolumeCard({ stats, compact = false }: {
     )
   }
   const pace = stats.avg_ratio
+  const curveOk = stats.pace_basis === 'curve'
+  const curveDays = stats.curve?.days_by_index ?? {}
+  const curveN = Math.max(0, ...Object.values(curveDays))
   // 节奏倍数映射到条宽: 0.5× 以下空, 1.5× 以上满, 1× 居中
   const barW = (r: number | null) => Math.max(0, Math.min(100, ((r ?? 0) - 0.3) / 1.2 * 100))
   return (
@@ -363,7 +369,7 @@ function VolumeCard({ stats, compact = false }: {
       <div className="flex flex-wrap items-baseline justify-between gap-x-3">
         <span className="text-[11px] text-muted">
           成交量对比
-          <span className="ml-1.5 text-[10px] text-muted/80">vs 近 {stats.baseline_days} 日均量</span>
+          <span className="ml-1.5 text-[10px] text-muted/80">vs 近 {stats.baseline_days} 日中位量</span>
         </span>
         <span className="flex items-baseline gap-2 text-[10px] text-muted">
           {stats.half_day && (
@@ -371,7 +377,8 @@ function VolumeCard({ stats, compact = false }: {
           )}
           {pace != null && (
             <span>
-              节奏 <span className="font-mono font-semibold text-primary">{pace.toFixed(2)}×</span>
+              {curveOk ? '节奏' : '累计'}{' '}
+              <span className="font-mono font-semibold text-primary">{pace.toFixed(2)}×</span>
             </span>
           )}
           <span>已过时段 {stats.session_pct.toFixed(0)}%</span>
@@ -394,14 +401,18 @@ function VolumeCard({ stats, compact = false }: {
               </div>
               <div className="mt-1 flex justify-between font-mono text-[10px] text-muted">
                 <span>{fmtShares(it.volume)}</span>
-                <span>均 {fmtShares(it.baseline)}</span>
+                <span>{it.typical_share != null && it.is_today && curveOk
+                  ? `典型 ${it.typical_share.toFixed(0)}%`
+                  : `中位 ${fmtShares(it.baseline)}`}</span>
               </div>
             </div>
           )
         })}
       </div>
       <p className="mt-auto pt-1 text-[9.5px] leading-tight text-muted">
-        指数成分股成交股数合计（非成交额），分子分母同源腾讯日K；节奏=累计÷均量÷已过时段{stats.half_day ? '（半日市已折算）' : ''}
+        {curveOk
+          ? `指数成分股成交股数合计（非成交额），分子分母同源腾讯日K；节奏=累计÷中位量÷该时点典型累计占比（${curveN} 日曲线${stats.half_day ? '，半日市已折算' : ''}）`
+          : `指数成分股成交股数合计；数字为「累计 ÷ 中位量」（非节奏）。日内占比曲线累积中 ${curveN}/${stats.curve.min_days ?? 2} 日，达标后自动换成节奏倍数`}
       </p>
     </section>
   )

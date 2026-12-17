@@ -271,3 +271,76 @@ def test_temporarily_unreadable_watchlist_keeps_market_and_detail_demand(market,
     service.subscribe_quotes('detail', ['000300.SH'])
     service._fetch_full_market_quotes()
     assert {'000985.SH', '000300.SH', '159558.SZ'} <= set(quotes.get.call_args.kwargs['symbols'])
+
+
+# ── 指数快照复用: 别让实时行情吃光数据源配额 ──────────────────────────
+def _fuyao_market(monkeypatch, tmp_path):
+    """构造走「自定义源」分支的行情服务, 记录真实发生的端点调用次数。"""
+    from app.data_providers import custom as custom_sources
+
+    monkeypatch.setattr(watchlist, "list_symbols", lambda: [{"symbol": "600519.SH"}])
+    monkeypatch.setattr(preferences, "get_realtime_data_provider", lambda: "fuyao")
+    monkeypatch.setattr(preferences, "load", lambda: {
+        "realtime_data_provider": "fuyao", "realtime_pull_stock": True,
+        "realtime_pull_etf": False,
+    })
+    repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path),
+        get_index_symbol_set=lambda: set(CORE_INDEX_SYMBOLS),
+        get_etf_symbol_set=lambda: set(),
+        get_etf_instruments=lambda: pl.DataFrame({"symbol": []}),
+    )
+    service = quote_service.QuoteService()
+    service.set_repo(repo)
+    captured = []
+    monkeypatch.setattr(
+        service, "_process_full_market_records",
+        lambda records, **kw: captured.append((records, kw)),
+    )
+    calls = {"realtime": 0, "index": 0}
+    source = ["fuyao"]
+
+    class Provider:
+        def get_realtime(self):
+            calls["realtime"] += 1
+            return [{"symbol": "600519.SH", "last_price": 10.0, "timestamp": 1}]
+
+        def get_realtime_indices(self, symbols):
+            calls["index"] += 1
+            return [{"symbol": s, "last_price": 3000.0, "timestamp": 1} for s in symbols]
+
+    monkeypatch.setattr(custom_sources, "provider_has_dataset", lambda name, ds: ds == "realtime")
+    monkeypatch.setattr(custom_sources, "get_provider", lambda name: Provider())
+    return service, calls, source, captured
+
+
+def test_index_snapshot_is_reused_within_ttl(monkeypatch, tmp_path):
+    """指数是独立端点, 每轮都拉会占掉免费额度的一半 (2026-12-10 日K因此 429)。
+
+    股票快照必须每轮拉 (行情本体), 指数 30 秒复用一次就够 —— 看板上的指数
+    点位最多旧 30 秒, 但把实时占用从 ~20 次/分钟降到 ~11 次/分钟。
+    """
+    service, calls, _, _ = _fuyao_market(monkeypatch, tmp_path)
+    service._fetch_full_market_quotes()
+    service._fetch_full_market_quotes()
+    service._fetch_full_market_quotes()
+
+    assert calls["realtime"] == 3          # 股票每轮都拉
+    assert calls["index"] == 1             # 指数只拉首轮
+
+    # 超过 TTL 后重新拉取
+    service._index_snapshot_mono -= quote_service._INDEX_SNAPSHOT_TTL_S + 1
+    service._fetch_full_market_quotes()
+    assert calls["index"] == 2
+
+
+def test_index_snapshot_cache_is_not_shared_across_sources(monkeypatch, tmp_path):
+    """换源后不能继续用旧源的指数 (点位口径可能不同), 必须重新拉。"""
+    service, calls, _, _ = _fuyao_market(monkeypatch, tmp_path)
+    service._fetch_full_market_quotes()
+    assert service._index_snapshot_source == "fuyao"
+
+    service._index_snapshot_source = "other-source"   # 模拟换源
+    service._fetch_full_market_quotes()
+    assert calls["index"] == 2
+    assert service._index_snapshot_source == "fuyao"

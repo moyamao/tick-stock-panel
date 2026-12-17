@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import shutil
 import time
@@ -33,7 +34,11 @@ from app.enriched_generation import (
     enriched_publication_incomplete,
 )
 from app.market_time import cn_today
-from app.parquet import scan_daily_parquet, scan_enriched_parquet, scan_parquet_compat
+from app.parquet import (
+    scan_daily_partitioned,
+    scan_enriched_parquet,
+    scan_parquet_compat,
+)
 from app.price_limits import (
     no_limit_window_days,
     no_limit_window_margin_days,
@@ -1160,9 +1165,7 @@ def load_benchmark_momentum(data_dir: Path) -> pl.DataFrame | None:
                 if sym not in bench_of:
                     wanted.append(sym)
                     bench_of[sym] = bench_key
-        lf = scan_daily_parquet(
-            index_glob, cast_options=pl.ScanCastOptions(integer_cast="allow-float")
-        )
+        lf = scan_daily_partitioned(index_glob)
         df_idx = (
             lf.filter(pl.col("symbol").is_in(wanted))
             .select(["symbol", "date", "close"])
@@ -1510,6 +1513,35 @@ def _compute_storage_batches(
     return pl.concat(parts, how="diagonal_relaxed", rechunk=False)
 
 
+def _scan_daily_partitioned(files: list[Path] | list[str]) -> pl.LazyFrame:
+    """扫描日K分区, 日期缺失时按 date= 目录名补列 (见 app.parquet)。
+
+    旧分区里混着 part-hist-N / part-merged-N 这类历史分片: 它们的 schema 只有
+    symbol + OHLCV, 日期只写在目录名上。按固定 schema 直读会被 missing_columns
+    填成 null, 全历史因此冒出数百万行「日期缺失」的伪非法行, 修补重算直接拒绝
+    执行 (2026-12-01 的整站阻塞就卡在这一步), 全量重建则会算错或直接抛错。
+    """
+    return scan_daily_partitioned(files)
+
+
+def _drop_undated(raw: pl.DataFrame, where: str) -> pl.DataFrame:
+    """丢弃无法定位日期的行, 并留下告警。
+
+    hive 分区能按 date= 目录名补列; 若某文件既不在 date= 目录下、自身也没有
+    date 列, 它仍会以 null 日期混进来。这类行既算不出有意义的指标, 发布时还会
+    生成 date=None 的脏分区, 让对应标的从所有正常日期分区里消失。
+    """
+    if "date" not in raw.columns or raw["date"].null_count() == 0:
+        return raw
+    lost = raw["date"].null_count()
+    symbols = raw.filter(pl.col("date").is_null())["symbol"].n_unique()
+    logger.warning(
+        "%s: 丢弃 %d 行无法定位日期的日K (涉及 %d 只标的), 请检查 kline_daily 分区命名",
+        where, lost, symbols,
+    )
+    return raw.filter(pl.col("date").is_not_null())
+
+
 def recompute_daily_symbols(
     repo, asset_type: str, *, start: date, symbols: list[str] | None,
     on_batch_done: Callable[[int, int], None] | None = None,
@@ -1526,7 +1558,7 @@ def recompute_daily_symbols(
     files = repo.daily_repair_files(asset_type)
     if not files:
         raise ValueError("没有可用于重算的原始日K")
-    raw_scan = scan_daily_parquet(files, cast_options=pl.ScanCastOptions(integer_cast="allow-float"))
+    raw_scan = _scan_daily_partitioned(files)
     selected = sorted(set(symbols)) if symbols is not None else raw_scan.select("symbol").unique().collect()["symbol"].to_list()
     if not selected:
         raise ValueError("没有可用于重算的股票")
@@ -1541,7 +1573,11 @@ def recompute_daily_symbols(
     try:
         for offset in range(0, len(selected), batch_size):
             batch = selected[offset:offset + batch_size]
-            raw = raw_scan.filter(pl.col("symbol").is_in(batch)).sort(["symbol", "date"]).collect(engine="streaming")
+            raw = _drop_undated(
+                raw_scan.filter(pl.col("symbol").is_in(batch))
+                .sort(["symbol", "date"]).collect(engine="streaming"),
+                "修补重算",
+            )
             bad = data_integrity.invalid_daily_rows(raw)
             if not bad.is_empty():
                 issues = data_integrity.inspect_invalid_history(root, daily_dirname(asset_type), files, bad)
@@ -1593,7 +1629,7 @@ def run_pipeline(data_dir: Path | None = None,
         d, "stock", recover=True, claim_wait_s=_PUBLICATION_CLAIM_WAIT_S,
     )
     try:
-        return _run_pipeline_impl(
+        written = _run_pipeline_impl(
             data_dir=data_dir,
             symbols=symbols,
             new_dates_only=new_dates_only,
@@ -1603,6 +1639,14 @@ def run_pipeline(data_dir: Path | None = None,
     except BaseException:
         publication.abandon()
         raise
+    # 发布成功 = 这批日期的原始日K与 enriched 都已定版, 对应的「待修补/待重算」
+    # 标记必须同时消失。否则标记会一直挂在状态文件里, 次日开盘后 assert_usable
+    # 直接停掉全站计算 (2026-12-01 实证), 只能人工清理。
+    with contextlib.suppress(Exception):
+        from app.services import daily_health
+
+        daily_health.reconcile(d, assets=["stock"])
+    return written
 
 
 def _run_pipeline_impl(data_dir: Path | None = None,
@@ -1642,11 +1686,13 @@ def _run_pipeline_impl(data_dir: Path | None = None,
     factor_path = d / "adj_factor" / "all.parquet"
     inst_glob = str(d / "instruments" / "**" / "*.parquet")
 
-    if not daily_dir.exists() or not any(daily_dir.rglob("*.parquet")):
+    daily_files = (
+        sorted(str(p) for p in daily_dir.rglob("*.parquet")) if daily_dir.exists() else []
+    )
+    if not daily_files:
         logger.info("无日K数据, 跳过管道")
         return 0
 
-    daily_glob = (daily_dir / "**" / "*.parquet").as_posix()
     _cast = pl.ScanCastOptions(integer_cast="allow-float")
     written = 0
 
@@ -1681,10 +1727,12 @@ def _run_pipeline_impl(data_dir: Path | None = None,
         if new_date_dirs:
             # 计算阶段可能持续数分钟且不写分区, 先续一次心跳再开始。
             publication.heartbeat()
-            raw_new = scan_daily_parquet(new_date_dirs[0] / "*.parquet", cast_options=_cast)
-            for nd in new_date_dirs[1:]:
-                raw_new = pl.concat([raw_new, scan_daily_parquet(nd / "*.parquet", cast_options=_cast)], how="diagonal_relaxed")
+            new_files = sorted(
+                str(f) for nd in new_date_dirs for f in nd.glob("*.parquet")
+            )
+            raw_new = _scan_daily_partitioned(new_files)
             raw_new = raw_new.sort(["symbol", "date"]).collect(streaming=True)
+            raw_new = _drop_undated(raw_new, "增量新日期")
 
             # 增量模式: 只算新日期, 但指标需要历史窗口
             # 读已有 enriched 最近 60 天作为历史前缀
@@ -1737,9 +1785,9 @@ def _run_pipeline_impl(data_dir: Path | None = None,
         # 3. 受除权因子影响的个股: 重算全部已有日期 (累积因子链变了)
         if symbols:
             sym_set = set(symbols)
-            raw_sym = scan_daily_parquet(daily_glob, cast_options=_cast).sort(["symbol", "date"])
+            raw_sym = _scan_daily_partitioned(daily_files).sort(["symbol", "date"])
             raw_sym = raw_sym.filter(pl.col("symbol").is_in(list(sym_set)))
-            raw_sym = raw_sym.collect(streaming=True)
+            raw_sym = _drop_undated(raw_sym.collect(streaming=True), "除权重算")
             if not raw_sym.is_empty():
                 factors_sym = factors.filter(pl.col("symbol").is_in(list(sym_set))) if not factors.is_empty() else factors
                 inst_sym = instruments.filter(pl.col("symbol").is_in(list(sym_set))) if not instruments.is_empty() else instruments
@@ -1782,9 +1830,8 @@ def _run_pipeline_impl(data_dir: Path | None = None,
     import gc
 
     # ── 按 symbol 分批处理: 指标全部 over("symbol") 分组, 分批不改变结果 ──
-    # 文件列表只收集一次, 批间复用 (避免每批重新展开 glob)
-    daily_files = sorted(str(p) for p in daily_dir.rglob("*.parquet"))
-    lf_all = scan_daily_parquet(daily_files, cast_options=_cast)
+    # 文件列表在函数入口收集一次 (daily_files), 批间复用
+    lf_all = _scan_daily_partitioned(daily_files)
     if symbols:
         sym_set = set(symbols)
         lf_all = lf_all.filter(pl.col("symbol").is_in(list(sym_set)))
@@ -1831,9 +1878,11 @@ def _run_pipeline_impl(data_dir: Path | None = None,
             batch_syms = all_symbols[batch_start:batch_end]
 
             # 只读取本批 symbol 的数据
-            lf_batch = scan_daily_parquet(daily_files, cast_options=_cast)
+            lf_batch = _scan_daily_partitioned(daily_files)
             lf_batch = lf_batch.filter(pl.col("symbol").is_in(batch_syms))
-            raw = lf_batch.sort(["symbol", "date"]).collect(streaming=True)
+            raw = _drop_undated(
+                lf_batch.sort(["symbol", "date"]).collect(streaming=True), "全量重建"
+            )
 
             if raw.is_empty():
                 continue

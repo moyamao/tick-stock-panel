@@ -37,6 +37,8 @@ from statistics import median
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from app.services import us_intraday_curve
+
 logger = logging.getLogger(__name__)
 
 US_TZ = ZoneInfo("America/New_York")
@@ -801,14 +803,21 @@ def sentiment_sample() -> dict:
 
 
 _VOLUME_TTL = 60.0
-_VOLUME_BASELINE_DAYS = 20
+# 与 A 股看板同口径: 63 个交易日 ≈ 一个季度。A 股那边 250 日基准会让指标长期
+# 喊「缩量」(见 turnover_baseline 模块 docstring), 美股同样存在中枢漂移, 且
+# 一年前的成交股数还混着拆股/指数调整前的口径, 故两边统一取季度。
+_VOLUME_BASELINE_DAYS = 63
+# 日K 请求条数: 63 个基准日 + 当日 + 余量
+_VOLUME_KLINE_COUNT = _VOLUME_BASELINE_DAYS + 10
 
 
 def _session_progress(state: dict) -> float:
     """已过连续交易时段的百分比 (0-100)。
 
-    不做 U 型折算: 美股日内分布比 A 股平缓, 免费源又没有分钟基准, 与其套一条猜出来
-    的曲线, 不如把「今日累计占均量」与「时间已过」并排给出 —— 前者大于后者才是放量。
+    只表达「钟表时间走了多少」, 不做任何量能折算 —— 折算交给
+    `us_intraday_curve` 用历史累积占比曲线完成。原实现把这段线性进度当成
+    量能分母直接去除, 等于假设 390 分钟均匀成交; 而美股开盘第一分钟 (含
+    集合竞价 + market-on-open) 就占全天 20~36%, 线性折算在早盘会高估 2~4 倍。
     """
     if state.get("state") == "pre":
         return 0.0
@@ -820,7 +829,7 @@ def _session_progress(state: dict) -> float:
     return round(clamped / US_SESSION_MINUTES * 100, 1)
 
 
-def _tencent_index_volumes(full: str, count: int = 45) -> list[tuple[str, float]]:
+def _tencent_index_volumes(full: str, count: int = _VOLUME_KLINE_COUNT) -> list[tuple[str, float]]:
     """腾讯指数日K的 (日期, 成交股数)。指数代码不接受交易所后缀, 直接 usINX/usNDX/usDJI。"""
     payload = _http_json_url(f"{_TX_DAILY}?param={full},day,,,{count},hfq", timeout=15.0)
     node = (payload.get("data") or {}).get(full) or {}
@@ -895,7 +904,7 @@ def _session_info() -> dict:
 
 
 def volume_stats() -> dict:
-    """指数成交量 vs 近 20 日均量 —— 对应 A 股看板的「量能水位」。
+    """指数成交量 vs 近 63 个交易日中位量 —— 对应 A 股看板的「量能水位」。
 
     口径是**指数成分股成交股数合计**, 不是成交额: 美股没有免费的全市场成交额汇总,
     而指数成交量已足以表达参与度。罗素2000 (IWM) 缺席 —— 它是 ETF, 腾讯只回 1 根
@@ -905,8 +914,14 @@ def volume_stats() -> dict:
     (47 亿股, 与腾讯 usIXIC 吻合), 拿它去比腾讯 usNDX 的 18 亿均量会得出 2.6 倍的
     假放量。宁可接受腾讯免费档几分钟的延迟, 也不能混口径。
 
-    盘中额外给出 `pace_ratio` (按时间进度还原的节奏倍数): 只看「累计 ÷ 全天均量」
-    会永远是缩量, 必须和「时间已过多少」一起读。
+    基准窗口与统计量都与 A 股统一 (63 个交易日 / 中位): 期权到期日、指数调整日的
+    单日巨量会把均量抬高, 之后两三周都被误读成缩量; 中位数抗这种单日尖峰。
+
+    盘中额外给出 `pace_ratio` (节奏倍数): 分母不是「时间进度」而是「该时点的历史
+    典型累计占比」(见 `us_intraday_curve`)。线性折算在开盘 30 分钟内会高估 2~4 倍,
+    让三个指数同一天分化出 2 倍差距 —— 那是开盘集中度差异, 不是量能差异。
+    曲线尚未积累够样本时 `pace_ratio` 为 None, 只并排给 ratio 与 session_pct,
+    绝不拿线性折算顶替。
     """
     cached = _cache_get("volume_stats", _scan_ttl(_VOLUME_TTL, 300.0))
     if cached is not None:
@@ -918,6 +933,12 @@ def volume_stats() -> dict:
     half_day = info["half_day"]
     session = {"minutes": info["minutes"]}
     errors: dict[str, str] = dict(info["errors"])
+    # 曲线可用时用它折算; 半日市按真实结束分钟取 share (曲线本身是全日的)
+    curve_ok = us_intraday_curve.available()
+    if half_day and session.get("minutes"):
+        eff_seq = float(session["minutes"])
+    else:
+        eff_seq = us_intraday_curve.seq_now(datetime.now(US_TZ))
     items: list[dict] = []
     for code, full in _TX_INDEX_CODES.items():
         name = next((t["name"] for t in _INDEX_TILES if t["code"] == code), code)
@@ -926,18 +947,26 @@ def volume_stats() -> dict:
         except Exception as exc:  # noqa: BLE001 - 单个指数失败不影响其余
             errors[code] = str(exc)
             continue
-        if len(rows) < 6:
+        if len(rows) < 20:
             errors[code] = f"历史样本不足 ({len(rows)})"
             continue
         bar_date, volume = rows[-1]
         hist = [v for _, v in rows[:-1]][-_VOLUME_BASELINE_DAYS:]
-        baseline = sum(hist) / len(hist)
+        # 中位而非均值: 与 A 股同期基准同口径, 抗单日巨量尖峰
+        baseline = median(hist)
         if baseline <= 0 or volume <= 0:
             continue
         # 最新 bar 不是当日 (周末/节假日) 时它已是完整交易日, 进度按 100% 算
         is_today = bar_date == state["et_date"]
-        eff_pct = pct if is_today else 100.0
         ratio = volume / baseline
+        if is_today and curve_ok:
+            p = us_intraday_curve.pace(ratio, eff_seq, code)
+            pace_val, share_val = p["pace"], p["share"]
+        elif is_today:
+            pace_val, share_val = None, None
+        else:
+            # 已收盘: 全天量 ÷ 中位量 就是节奏本身
+            pace_val, share_val = round(ratio, 3), 1.0
         items.append({
             "code": code,
             "name": name,
@@ -947,12 +976,17 @@ def volume_stats() -> dict:
             "baseline": round(baseline, 1),
             "days": len(hist),
             "ratio": round(ratio, 3),
-            # 盘中还原成「按当前节奏走完全天」的倍数; 前 8% 时段噪声过大, 不给
-            "pace_ratio": round(ratio / (eff_pct / 100), 3) if eff_pct >= 8 else None,
+            "pace_ratio": pace_val,
+            "typical_share": None if share_val is None else round(share_val * 100, 1),
         })
 
     ratios = sorted(i["pace_ratio"] if i["pace_ratio"] is not None else i["ratio"] for i in items)
     mid_ratio = ratios[len(ratios) // 2] if ratios else None
+    # 以「实际有没有用曲线折算」为准, 而不是「曲线是否可用」: 收盘后 pace 就是
+    # 全天量÷中位量, 与曲线无关, 此时不该标成 curve。
+    used_curve = curve_ok and any(
+        i["pace_ratio"] is not None and i["is_today"] for i in items
+    )
     out = {
         "as_of": datetime.now(US_TZ).isoformat(timespec="seconds"),
         "state": state["state"],
@@ -963,6 +997,8 @@ def volume_stats() -> dict:
         "basis": "指数成分股成交股数合计",
         "items": items,
         "avg_ratio": None if mid_ratio is None else round(mid_ratio, 3),
+        "pace_basis": "curve" if used_curve else None,
+        "curve": us_intraday_curve.curve_meta(),
         "errors": errors,
     }
     _cache_put("volume_stats", out)

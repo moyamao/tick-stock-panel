@@ -559,7 +559,7 @@ export interface OverviewMarket {
     avg: number
     median?: number
     concentration?: number
-    /** 近一年成交额基准与当日对比（近 N 个交易日日均/中位/分位） */
+    /** 成交额基准与当日对比（近 N 个交易日日均/中位/分位；N 默认 63 ≈ 一个季度） */
     baseline?: {
       days?: number
       window_days?: number
@@ -570,7 +570,12 @@ export interface OverviewMarket {
       start?: string | null
       end?: string | null
       vs_avg_pct?: number | null
+      /** 在基准窗口内的分位（0~100） */
       percentile?: number | null
+      /** 在近一年（long_days 个交易日）里的分位：判断是不是历史级别地量/天量 */
+      percentile_1y?: number | null
+      /** percentile_1y 的窗口长度（通常 250） */
+      long_days?: number
       intraday?: boolean
       paced_amount?: number | null
       elapsed_minutes?: number | null
@@ -584,7 +589,7 @@ export interface OverviewMarket {
       window_start?: string
       window_end?: string
       n_days?: number
-      /** 同期对比：当日累计 vs 过去一年「同一交易分钟」的累计额分布（不外推） */
+      /** 同期对比：当日累计 vs 过去 N 个交易日「同一交易分钟」的累计额分布（不外推） */
       same_minute?: {
         available?: boolean
         /** 'too_early' | 'closed' | 'no_baseline' | 'error' */
@@ -1521,6 +1526,11 @@ export interface AlertEvent {
   sector_source_field?: string
   sector_value?: string
   sector_level?: number | null
+  /** 速涨（fast_rise）分级标签：只标注，不参与判定 */
+  sector_median?: number
+  tier?: string
+  tags?: string[]
+  intraday_only?: boolean
   window_change_pct?: number | null
   coverage_ratio?: number
   valid_count?: number
@@ -3000,10 +3010,12 @@ export interface UsVolumeStatItem {
   volume: number
   baseline: number
   days: number
-  /** 今日量 ÷ 20日均量 */
+  /** 今日量 ÷ 63日中位量 */
   ratio: number
-  /** 按已过时段还原的节奏倍数, 盘中才有意义; 前 8% 时段为 null */
+  /** 按「该时点历史典型累计占比」还原的节奏倍数; 曲线未建成时为 null */
   pace_ratio: number | null
+  /** 折算用到的历史典型累计占比(%), 供展示「分母是多少」 */
+  typical_share: number | null
 }
 
 export interface UsVolumeStats {
@@ -3017,6 +3029,19 @@ export interface UsVolumeStats {
   basis: string
   items: UsVolumeStatItem[]
   avg_ratio: number | null
+  /** 'curve' = 用了日内累积占比曲线; null = 曲线未建成, 只给累计与时间进度 */
+  pace_basis: 'curve' | null
+  /** 曲线出处(样本天数/窗口), 前端用来标口径 */
+  curve: {
+    n_days: number
+    /** 启用门槛(样本天数), 前端不要硬编码 */
+    min_days?: number
+    window_start: string
+    window_end: string
+    points: number
+    days_by_index: Record<string, number>
+    available: boolean
+  }
   errors: Record<string, string>
 }
 

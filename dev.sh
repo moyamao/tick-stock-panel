@@ -284,42 +284,73 @@ fi
 # 所以统一改成显式判断，不再依赖 wait -n 的语义。
 
 probe_ok() {
-  curl -sf -m 5 -o /dev/null "$1" >/dev/null 2>&1
+  curl -sf -m "${HEALTH_PROBE_TIMEOUT:-8}" -o /dev/null "$1" >/dev/null 2>&1
 }
 
 if [ "$LAUNCHD_MANAGED" = "1" ]; then
+  # 判定口径: 从「连续 N 次探测失败」改成「连续不可用时长超阈值」。
+  # 旧的 3 次 × 15s = 45s 容忍度会被两类完全正常的事件打成误判:
+  #   1) uvicorn --reload: 保存代码后后端要 8~12s 才回来, 期间探测必失败;
+  #      连着改几个文件就能攒够 3 次 → dev.sh 主动退出 → launchd 重新拉起
+  #      (又要 60s 宽限 + 7s prewarm), 于是「改代码越勤, 面板重启越频繁」。
+  #      这正是 launchctl 里 runs=13 的来源。
+  #   2) matrix cache prewarm / 每日流水线 / 盘中全量计算: 后台线程抢 GIL,
+  #      单 worker 下普通接口可能被拖到秒级甚至超时, 同样被计成「失败」。
+  # 另外后端探针从 /api/strategies 换成 /health: 后者纯内存返回, 不碰数据库、
+  # 不碰策略引擎, 实测 2~4ms; 前者在重载/流水线期间会被拖到秒级。
+  # 只有「真挂死」才会让 /health 连续几分钟都不通。
+  BACKEND_DOWN_LIMIT="${HEALTH_BACKEND_DOWN_LIMIT:-180}"
+  FRONTEND_DOWN_LIMIT="${HEALTH_FRONTEND_DOWN_LIMIT:-90}"
+
   info "运行方式: launchd 托管 — 启用健康探测 (前端 $FRONTEND_PORT / 后端 $BACKEND_PORT)"
-  info "宽限 ${HEALTH_GRACE:-60}s, 每 ${HEALTH_INTERVAL:-15}s 探一次, 连续 ${HEALTH_MAX_FAIL:-3} 次失败则退出以触发重启"
+  info "宽限 ${HEALTH_GRACE:-60}s, 每 ${HEALTH_INTERVAL:-15}s 探一次; 后端连续不可用 ${BACKEND_DOWN_LIMIT}s / 前端 ${FRONTEND_DOWN_LIMIT}s 才重启"
 
   # 启动宽限: vite 冷启动、uvicorn 能力探测(约 7s)都要时间, 立即探测会误判
   sleep "${HEALTH_GRACE:-60}"
 
-  fail_backend=0
-  fail_frontend=0
+  # 用 -1 表示「当前可用」: $SECONDS 可以是 0, 用 0 当哨兵会和「刚失败」撞车,
+  # 导致同一个时刻重复打印「开始计时」。
+  backend_down_since=-1
+  frontend_down_since=-1
   while true; do
-    if probe_ok "http://127.0.0.1:$BACKEND_PORT/api/strategies"; then
-      if [ "$fail_backend" -gt 0 ]; then
-        ok "后端已恢复"
+    now=$SECONDS
+
+    if probe_ok "http://127.0.0.1:$BACKEND_PORT/health"; then
+      if [ "$backend_down_since" -ge 0 ]; then
+        ok "后端已恢复 (不可用 $((now - backend_down_since))s)"
+        backend_down_since=-1
       fi
-      fail_backend=0
     else
-      fail_backend=$((fail_backend + 1))
-      warn "后端探测失败 $fail_backend/${HEALTH_MAX_FAIL:-3}"
+      if [ "$backend_down_since" -lt 0 ]; then
+        backend_down_since=$now
+        warn "后端探测失败, 开始计时 (需连续 ${BACKEND_DOWN_LIMIT}s 才重启)"
+      else
+        warn "后端不可用 $((now - backend_down_since))s / ${BACKEND_DOWN_LIMIT}s"
+      fi
     fi
 
     if probe_ok "http://127.0.0.1:$FRONTEND_PORT/"; then
-      if [ "$fail_frontend" -gt 0 ]; then
-        ok "前端已恢复"
+      if [ "$frontend_down_since" -ge 0 ]; then
+        ok "前端已恢复 (不可用 $((now - frontend_down_since))s)"
+        frontend_down_since=-1
       fi
-      fail_frontend=0
     else
-      fail_frontend=$((fail_frontend + 1))
-      warn "前端探测失败 $fail_frontend/${HEALTH_MAX_FAIL:-3}"
+      if [ "$frontend_down_since" -lt 0 ]; then
+        frontend_down_since=$now
+        warn "前端探测失败, 开始计时 (需连续 ${FRONTEND_DOWN_LIMIT}s 才重启)"
+      else
+        warn "前端不可用 $((now - frontend_down_since))s / ${FRONTEND_DOWN_LIMIT}s"
+      fi
     fi
 
-    if [ "$fail_backend" -ge "${HEALTH_MAX_FAIL:-3}" ] || \
-       [ "$fail_frontend" -ge "${HEALTH_MAX_FAIL:-3}" ]; then
-      err "服务不健康, 主动退出以便 launchd 拉起新实例"
+    if [ "$backend_down_since" -ge 0 ] && \
+       [ $((now - backend_down_since)) -ge "$BACKEND_DOWN_LIMIT" ]; then
+      err "后端连续 $((now - backend_down_since))s 无响应, 主动退出以便 launchd 拉起新实例"
+      cleanup
+    fi
+    if [ "$frontend_down_since" -ge 0 ] && \
+       [ $((now - frontend_down_since)) -ge "$FRONTEND_DOWN_LIMIT" ]; then
+      err "前端连续 $((now - frontend_down_since))s 无响应, 主动退出以便 launchd 拉起新实例"
       cleanup
     fi
 

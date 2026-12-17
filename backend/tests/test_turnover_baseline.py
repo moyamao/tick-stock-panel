@@ -252,3 +252,46 @@ def test_curve_meta_reports_source_window() -> None:
     m = ic.curve_meta()
     assert m["n_days"] > 0
     assert m["window_start"] < m["window_end"]
+
+
+# ---------------------------------------------------------------- 窗口口径
+
+def test_default_window_is_one_quarter(tmp_path) -> None:
+    """默认基准窗口必须是一个季度（63 个交易日），且长窗口固定 250 日。
+
+    250 日窗口会让指标长期喊「缩量」：本地实测最近 60 个交易日有 98% 的日子
+    读数 <0.9（2025-11~2026-06 日均 2.2~2.4 万亿，2026-08 后降到 1.6~1.7 万亿），
+    指标失去区分度。窗口若被改回一年，这里会立刻炸。
+    """
+    assert tb.DEFAULT_DAYS == 63
+    assert tb.LONG_DAYS == 250
+
+    start = date(2026, 1, 1)
+    _build_history(tmp_path, start, [1.5e12] * 30)
+    today = start + timedelta(days=30)
+
+    out = tb.build_baseline(tmp_path, today, 1.5e12)
+    assert out["window_days"] == 63
+    assert out["long_days"] == 250
+    assert out["days"] == 30          # 实际样本只有 30 天
+    assert out["percentile_1y"] is not None
+
+
+def test_percentile_1y_reads_the_long_window(tmp_path) -> None:
+    """量能中枢下移时，季度分位与一年分位必须给出不同结论。
+
+    这正是把两个口径分开的原因：2026-12-02 那天，季度口径 1.06×（平量），
+    一年口径 0.78×（缩量）。若 percentile_1y 误用了季度窗口，两个数会一样。
+    """
+    start = date(2025, 1, 1)
+    old = [2.0e12] * 300
+    recent = [1.0e12 * (1 + 0.03 * ((i % 7) - 3)) for i in range(70)]
+    _build_history(tmp_path, start, old + recent)
+    today = start + timedelta(days=370)
+
+    out = tb.build_baseline(tmp_path, today, 1.0e12)
+    assert out["days"] == 63
+    # 季度窗口全是 1 万亿附近的量 → 今天处在中间
+    assert 25 <= out["percentile"] <= 60
+    # 一年窗口里 180 天是 2 万亿 → 今天落在低位
+    assert out["percentile_1y"] < 40

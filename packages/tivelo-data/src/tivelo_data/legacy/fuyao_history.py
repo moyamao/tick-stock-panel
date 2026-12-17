@@ -30,6 +30,21 @@ class FuyaoError(Exception):
         self.transport = transport
         self.retry_after = retry_after
 
+    @property
+    def rate_limited(self) -> bool:
+        """是否因配额/限流被拒 (与「标的无数据」「Key 无效」区分)。
+
+        扶摇两种拒绝形态: HTTP 429 (限速) 与信封 code=4001 且 message 含
+        quota/rate_limited (当日配额耗尽)。两者都会自行恢复, 调用方应尽快
+        停止本轮逐只重试并稍后重来 —— 继续硬撞只会把限流窗口拉得更长。
+        """
+        if self.status == 429:
+            return True
+        if str(self.code) != "4001":
+            return False
+        text = f"{self} {self.api_message}".lower()
+        return any(word in text for word in ("quota", "rate", "limit"))
+
 
 class FuyaoUnknownSymbolError(FuyaoError):
     """单标的历史接口明确拒绝当前代码;不代表整个数据源不可用。"""

@@ -37,7 +37,7 @@ from pathlib import Path
 import polars as pl
 
 from app.market_time import CN_TZ, cn_now, cn_today
-from app.parquet import scan_daily_parquet
+from app.parquet import scan_daily_partitioned
 from app.polars_guard import guarded_collect
 from app.services.index_const import CORE_INDEX_SYMBOLS
 from app.strategy.intraday_signals import IntradaySignalEvaluator
@@ -53,6 +53,12 @@ SOURCE_LABELS = {
 
 # final 定版确认容差: 快照时间戳允许早于边界 5s 内 (供应商时间戳精度不一)
 _FINAL_CONFIRM_SLACK_MS = 5_000
+
+# 指数快照复用窗口。指数在扶摇是独立端点 (一次请求拉全部所需指数), 每 6 秒轮询
+# 都拉 = 10 次/分钟, 与股票快照 (10 次/分钟) 一起把免费额度占满, 盘后 5580 只
+# 日K的批量请求就会 429 (2026-12-10 15:35 事故的真实链条)。指数变化慢, 30 秒
+# 复用不影响判断 (看板指数点位显示最多旧 30 秒), 却把实时占用砍掉近一半。
+_INDEX_SNAPSHOT_TTL_S = 30.0
 
 # final 定版边界与重试窗口终点 (北京时间)。收盘窗口终点 15:30, 恰与盘后管道
 # 启动同时: 管道运行期间轮询本就被暂停, 此后未确认的定版不再写盘, 当日分区
@@ -317,6 +323,11 @@ class QuoteService:
         # 异动边缘规则上次评估时间戳 (秒)。异动快照历史部分有 60s 缓存,
         # 但每次构建仍有全市场循环, 轮询线程里限频到 30s 一次。
         self._abnormal_last_eval = 0.0
+        # 指数快照复用 (见 _fetch_full_market_quotes): 指数是独立端点, 每轮都拉
+        # 会占掉扶摇免费额度的一半, 进而挤掉盘后日K。
+        self._index_snapshot_cache: list[dict] = []
+        self._index_snapshot_mono = 0.0
+        self._index_snapshot_source = ""
 
         # 拉取元信息 (给 SSE / status 用)
         self._fetch_time: float = 0.0       # perf_counter (用于计算 quote_age_ms)
@@ -459,20 +470,55 @@ class QuoteService:
     def boot_check(self) -> None:
         """启动时检查 preferences，若 enabled 则自动启动。
 
-        none 档无实时行情权限:即使 preferences 标记为 enabled,
-        也不启动,并同步 preferences 为关闭(避免 UI 误显示已开启)。
+        关键约束: **启动早期判定「无权限」不能落盘关闭用户开关**。
+
+        boot_check 跑在 lifespan 早期, 此时能力探测与自定义源注册可能都还没完成:
+        `realtime_data_provider='fuyao'` 会因为 fuyao 尚未注册而被
+        `_validated_provider` 回退成 tickflow, tickflow 免费档 → realtime_mode()
+        返回 none → 看似「无实时权限」。旧实现此时执行 _save_enabled(False),
+        用户的开关就被**永久**关掉, 之后任何重启都不会再启动实时行情 ——
+        2026-12-04 23:30 热重载踩中过一次, 直到 12-07 盘中才发现面板停在上一交易日。
+
+        现在: 只记日志并保留开关, 60s 后重试一次 (那时注册表与能力探测都就绪)。
+        UI 侧仍能看到 enabled=False, 不会误显示「已开启」。
         """
         from app.services import preferences
         if not self.is_realtime_allowed():
-            if preferences.get_realtime_quotes_enabled():
-                self._save_enabled(False)
+            wanted = preferences.get_realtime_quotes_enabled()
             # 带生效源: 便于判断「该切哪个源」, 而不是只看到 TickFlow 档位
             from app.data_providers.capabilities import capability_gate
             _, label = capability_gate("realtime")
-            logger.info("实时行情未启动: %s 不可用", label)
+            if wanted:
+                logger.info("实时行情暂未启动: %s 不可用 (保留用户开关, 60s 后重试)", label)
+                self._arm_boot_retry()
+            else:
+                logger.info("实时行情未启动: %s 不可用", label)
             return
         if preferences.get_realtime_quotes_enabled():
             self.start()
+
+    def _arm_boot_retry(self, delay: float = 60.0) -> None:
+        """启动早期误判后的自愈: 延迟重探, 避免一次时序问题毁掉整天的实时行情。"""
+        if getattr(self, "_boot_retry_armed", False):
+            return
+        self._boot_retry_armed = True
+
+        def retry() -> None:
+            self._boot_retry_armed = False
+            if self._running:
+                return
+            from app.services import preferences
+            if not preferences.get_realtime_quotes_enabled():
+                return
+            if self.is_realtime_allowed():
+                logger.info("实时行情重试成功: 能力已就绪, 启动轮询")
+                self.start()
+            else:
+                logger.info("实时行情重试仍未就绪: 保留用户开关, 等手动开启或下次启动")
+
+        t = threading.Timer(delay, retry)
+        t.daemon = True
+        t.start()
 
     def set_repo(self, repo) -> None:
         """注入 KlineRepository, 用于实时落盘。"""
@@ -905,15 +951,27 @@ class QuoteService:
                             | self._collect_monitor_index_symbols()
                             | demand["index"]
                         )
-                        try:
-                            fetched_indices = fetch_indices(wanted)
-                            if fetched_indices is None:
+                        reusable = (
+                            self._index_snapshot_cache
+                            and self._index_snapshot_source == provider_name
+                            and time.monotonic() - self._index_snapshot_mono < _INDEX_SNAPSHOT_TTL_S
+                        )
+                        if reusable:
+                            records = records + self._index_snapshot_cache
+                        else:
+                            try:
+                                fetched_indices = fetch_indices(wanted)
+                                if fetched_indices is None:
+                                    replace_index_cache = False
+                                else:
+                                    records = records + fetched_indices
+                                    # 只缓存成功结果: 失败时保留上一份, 让下一轮再试。
+                                    self._index_snapshot_cache = fetched_indices
+                                    self._index_snapshot_mono = time.monotonic()
+                                    self._index_snapshot_source = provider_name
+                            except Exception as e:  # noqa: BLE001
+                                logger.warning("自定义源指数行情拉取失败: %s", e)
                                 replace_index_cache = False
-                            else:
-                                records = records + fetched_indices
-                        except Exception as e:  # noqa: BLE001
-                            logger.warning("自定义源指数行情拉取失败: %s", e)
-                            replace_index_cache = False
                 except Exception as e:  # noqa: BLE001
                     logger.warning("自定义实时行情拉取失败: %s", e)
                     return
@@ -1462,6 +1520,7 @@ class QuoteService:
             # 通用监控规则评估 (统一引擎: signal/price/market/strategy)
             if self._app_state:
                 engine = getattr(self._app_state, "monitor_engine", None)
+                eval_df = enriched_today  # 无监控规则时供跟涨策略使用
                 if engine and engine.rule_count > 0:
                     # 预构建 symbol → name 映射 (enriched 已 drop name 列, 引擎触发时回填用)。
                     # 股票 + ETF + 指数三表合并走 _monitor_name_map -> repo.get_name_map()
@@ -1546,45 +1605,57 @@ class QuoteService:
 
                     paper_watch_events = [ev for ev in rule_events if is_paper_watch_event(ev)]
                     rule_events = [ev for ev in rule_events if not is_paper_watch_event(ev)]
-                    if rule_events:
-                        rule_events = self._format_extension_notifications(rule_events)
-                        # 落盘到 alerts.jsonl
-                        try:
-                            from app.services import alert_store
-                            alert_store.append_many(
-                                self._app_state.repo.store.data_dir, rule_events,
-                            )
-                        except Exception as e:  # noqa: BLE001
-                            logger.warning("告警落盘失败: %s", e)
-                        # 转为 SSE 推送格式 (兼容旧 alert schema)
-                        for ev in rule_events:
-                            alert = {
-                                "source": ev["source"],
-                                "type": ev["type"],
-                                "rule_id": ev.get("rule_id"),
-                                "strategy_id": ev.get("strategy_id") if ev["source"] == "strategy" else None,
-                                "symbol": ev["symbol"],
-                                "name": ev["name"],
-                                "message": ev["message"],
-                                "price": ev["price"],
-                                "change_pct": ev["change_pct"],
-                                "signals": ev["signals"],
-                                "severity": ev.get("severity", "info"),
-                                "conditions": ev.get("conditions") or [],
-                                "logic": ev.get("logic") or "and",
-                            }
-                            for key in (
-                                "sector_kind", "sector_key", "sector_name",
-                                "sector_source_field", "sector_value", "sector_level",
-                                "window_change_pct", "coverage_ratio", "valid_count",
-                                "total_count", "up_count", "down_count", "leader",
-                                "abnormal_window", "abnormal_value", "abnormal_threshold",
-                                "abnormal_closeness", "volume_delta", "volume_delta_span",
-                                "volume_delta_amount",
-                            ):
-                                if key in ev:
-                                    alert[key] = ev[key]
-                            all_alerts.append(alert)
+                # 速涨策略：独立于监控规则，即使没有任何规则也照常评估。
+                # 每轮轮询都喂一次价格，内部维护分钟级价格缓冲；只在连续竞价时段
+                # 出信号（09:35-11:30 / 13:00-15:00），1 分钟刷新一次。异常不得影响主链路。
+                if stock_ready:
+                    try:
+                        from app.services.fast_rise import evaluate as fast_rise_evaluate
+                        rule_events += fast_rise_evaluate(
+                            eval_df, self._app_state.repo.store.data_dir, now=cn_now(),
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("速涨策略评估失败 (不影响其他告警): %s", e)
+                if rule_events:
+                    rule_events = self._format_extension_notifications(rule_events)
+                    # 落盘到 alerts.jsonl
+                    try:
+                        from app.services import alert_store
+                        alert_store.append_many(
+                            self._app_state.repo.store.data_dir, rule_events,
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("告警落盘失败: %s", e)
+                    # 转为 SSE 推送格式 (兼容旧 alert schema)
+                    for ev in rule_events:
+                        alert = {
+                            "source": ev["source"],
+                            "type": ev["type"],
+                            "rule_id": ev.get("rule_id"),
+                            "strategy_id": ev.get("strategy_id") if ev["source"] == "strategy" else None,
+                            "symbol": ev["symbol"],
+                            "name": ev["name"],
+                            "message": ev["message"],
+                            "price": ev["price"],
+                            "change_pct": ev["change_pct"],
+                            "signals": ev["signals"],
+                            "severity": ev.get("severity", "info"),
+                            "conditions": ev.get("conditions") or [],
+                            "logic": ev.get("logic") or "and",
+                        }
+                        for key in (
+                            "sector_kind", "sector_key", "sector_name",
+                            "sector_source_field", "sector_value", "sector_level",
+                            "window_change_pct", "coverage_ratio", "valid_count",
+                            "total_count", "up_count", "down_count", "leader",
+                            "abnormal_window", "abnormal_value", "abnormal_threshold",
+                            "abnormal_closeness", "volume_delta", "volume_delta_span",
+                            "volume_delta_amount", "sector_limit_ups", "sector_change_pct",
+                            "activity_score", "candidate_rank",
+                        ):
+                            if key in ev:
+                                alert[key] = ev[key]
+                        all_alerts.append(alert)
 
             # 策略页实时回显: 不写文件 (实时行情每轮更新 enriched, 写文件会被 read_cache
             # 的 mtime 校验判过期, 反复读不到)。监控引擎本轮已算出的结果存在内存
@@ -2096,7 +2167,7 @@ class QuoteService:
         if cached is not None and cached[0] == key:
             return cached[1]
         frame = guarded_collect(
-            scan_daily_parquet([entry[0] for entry in files])
+            scan_daily_partitioned([entry[0] for entry in files])
             .select(columns)
             .filter((pl.col("date") >= today - timedelta(days=150)) & (pl.col("date") != today))
             .sort(["symbol", "date"]),
@@ -2178,7 +2249,7 @@ class QuoteService:
                 hist_df = self._etf_live_history(today, ohlcv_cols) if asset_type == "etf" else None
                 if hist_df is None:
                     hist_df = guarded_collect(
-                        scan_daily_parquet(daily_glob)
+                        scan_daily_partitioned(daily_glob)
                         # 多读一段自然日, 再按交易日计数确定窗口起点 (长假前后 90 个自然日不足 60 个交易日)
                         .filter(pl.col("date") >= cutoff - timedelta(days=60))
                         .select(ohlcv_cols)

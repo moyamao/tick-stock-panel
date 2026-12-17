@@ -12,6 +12,7 @@ from datetime import datetime
 
 import pytest
 
+from app.services import us_intraday_curve as uc
 from app.services import us_market as um
 from app.services.us_market import US_TZ
 
@@ -323,12 +324,35 @@ def _vol_rows(days: int = 21, base: float = 100.0, last: float = 40.0):
     return rows
 
 
-def _patch_volume(monkeypatch, *, pct=100.0, minutes=390, rows=None):
+def _patch_volume(monkeypatch, *, pct=100.0, minutes=390, rows=None, state="closed"):
     rows = rows or _vol_rows()
-    monkeypatch.setattr(um, "market_state", lambda: {"state": "closed", "et_date": "2026-11-27"})
+    monkeypatch.setattr(um, "market_state", lambda: {"state": state, "et_date": "2026-11-27"})
     monkeypatch.setattr(um, "_session_progress", lambda _s: pct)
     monkeypatch.setattr(um, "_tx_index_session", lambda _c: {"minutes": minutes})
     monkeypatch.setattr(um, "_tencent_index_volumes", lambda _c, count=45: rows)
+
+
+def _patch_curve(monkeypatch, *, seq=50.0, days=20, curves=None):
+    """注入一条线性累计曲线 (share = seq/390), 让 pace 的整除关系可直接验算。
+
+    只替数据不替逻辑: `available()` / `pace()` 仍走真实代码, 这样测的是
+    「曲线怎么用」而不是「桩怎么算」。
+    """
+    curve = tuple(i / 390 for i in range(391))
+    state = {"mtime": 1, "curves": curves if curves is not None else {"SPX": curve},
+             "days": {"SPX": days} if curves is None else {}, "n_days": days,
+             "from": "2026-11-01", "to": "2026-11-27"}
+    monkeypatch.setattr(uc, "_STATE", state)
+    monkeypatch.setattr(uc, "_ensure", lambda: None)
+    monkeypatch.setattr(uc, "seq_now", lambda _dt=None: seq)
+
+
+def _clear_curve(monkeypatch):
+    """模拟「曲线还没攒够样本」: 空曲线 + 空天数。"""
+    monkeypatch.setattr(uc, "_STATE", {"mtime": 1, "curves": {}, "days": {},
+                                       "n_days": 0, "from": "", "to": ""})
+    monkeypatch.setattr(uc, "_ensure", lambda: None)
+    monkeypatch.setattr(uc, "seq_now", lambda _dt=None: 50.0)
 
 
 def test_volume_stats_uses_same_source_for_numerator_and_baseline(monkeypatch):
@@ -348,26 +372,50 @@ def test_volume_stats_uses_same_source_for_numerator_and_baseline(monkeypatch):
 def test_volume_stats_recognises_half_day(monkeypatch):
     """半日市 13:00 就收盘, 分时累计量停在 250/390 分钟。若仍按钟表 100% 折算,
     节奏倍数会被系统性低估一半 —— 必须把进度截到真实收盘点。"""
-    _patch_volume(monkeypatch, pct=100.0, minutes=250)
+    _patch_volume(monkeypatch, pct=100.0, minutes=250, state="open")
+    _patch_curve(monkeypatch, seq=250.0)
     out = um.volume_stats()
 
     assert out["half_day"] is True
     assert out["session_pct"] == pytest.approx(250 / 390 * 100, abs=0.1)
+    # 分母用「250 分钟时的典型累计占比」= 250/390, 与半日市的真实进度一致
     assert out["items"][0]["pace_ratio"] == pytest.approx(0.4 / (250 / 390), abs=0.01)
+    assert out["items"][0]["typical_share"] == pytest.approx(250 / 390 * 100, abs=0.1)
+    assert out["pace_basis"] == "curve"
 
 
 def test_volume_stats_does_not_mistake_normal_day_for_half_day(monkeypatch):
     """盘中 10 点时量本来就只走了 8%, 光看 minutes < 390 会把每天都判成半日市。"""
-    _patch_volume(monkeypatch, pct=8.0, minutes=31)
+    _patch_volume(monkeypatch, pct=8.0, minutes=31, state="open")
+    _patch_curve(monkeypatch, seq=31.0)
     out = um.volume_stats()
 
     assert out["half_day"] is False
     assert out["session_pct"] == pytest.approx(8.0)
-    # 时段太早 (不足 8%) 不给节奏倍数, 免得用 1~2 分钟的噪声推出全天结论
-    assert out["items"][0]["pace_ratio"] is not None  # 8% 刚好够
-    _patch_volume(monkeypatch, pct=3.0, minutes=12)
+    # 曲线口径下「太早」按分钟序号判, 不再按时间百分比: seq=31 已够
+    assert out["items"][0]["pace_ratio"] == pytest.approx(0.4 / (31 / 390), abs=0.05)
+
+    # 开盘头 1 分钟 (seq<1.5) 不给: 那根含集合竞价, 单个 tick 的误差会被放大
     um._cache.clear()
+    _patch_curve(monkeypatch, seq=1.0)
     assert um.volume_stats()["items"][0]["pace_ratio"] is None
+
+
+def test_volume_stats_no_linear_fallback_when_curve_missing(monkeypatch):
+    """曲线未建成时不许拿「时间进度」顶替分母 —— 那是把早盘量放大 2~4 倍的元凶。"""
+    _patch_volume(monkeypatch, pct=11.3, minutes=44, state="open")
+    _clear_curve(monkeypatch)
+    um._cache.clear()
+    out = um.volume_stats()
+
+    assert out["pace_basis"] is None
+    item = out["items"][0]
+    assert item["pace_ratio"] is None
+    assert item["typical_share"] is None
+    # 只保留「累计 ÷ 中位量」这个不做任何折算的口径
+    assert item["ratio"] == pytest.approx(0.4)
+    assert out["avg_ratio"] == pytest.approx(0.4)
+    assert out["curve"]["available"] is False
 
 
 def test_volume_stats_skips_index_without_history(monkeypatch):
@@ -1059,3 +1107,24 @@ def test_perf_snapshot_is_non_blocking(monkeypatch):
     monkeypatch.setattr(um, "_refresh_perf_async", lambda rows: called.append(1))
     assert um._perf_snapshot([{"f12": "A"}]) is None
     assert not called          # pending 中不重复触发
+
+
+# ── 基准窗口与统计量: 与 A 股看板统一为「63 个交易日 / 中位」 ──────────────
+def test_volume_baseline_is_a_quarter_of_medians(monkeypatch):
+    """窗口统一为 63 个交易日, 统计量用中位。
+
+    均值会被期权到期日/指数调整日的单日巨量抬高, 之后两三周都被误读成缩量;
+    中位数抗这种尖峰。A 股同期基准同样用中位, 两边口径必须一致。
+    """
+    rows = [(f"2026-{1 + i // 28:02d}-{1 + i % 28:02d}", 100.0) for i in range(63)]
+    rows.append(("2026-11-27", 40.0))
+    rows[10] = (rows[10][0], 1000.0)          # 单日巨量尖峰: 均量会变成 114
+    _patch_volume(monkeypatch, rows=rows)
+
+    out = um.volume_stats()
+    item = out["items"][0]
+
+    assert out["baseline_days"] == 63
+    assert item["days"] == 63
+    assert item["baseline"] == pytest.approx(100.0)   # 中位, 不被尖峰带走
+    assert item["ratio"] == pytest.approx(0.4)

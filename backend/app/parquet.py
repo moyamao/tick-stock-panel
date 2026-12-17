@@ -44,9 +44,27 @@ def scan_parquet_compat(source: Any, **kwargs: Any) -> pl.LazyFrame:
 
 
 def scan_daily_parquet(source: Any, **kwargs: Any) -> pl.LazyFrame:
+    """按固定 schema 读日K; 不含 date= 分区补列。
+
+    读按日期分区落盘的日K (kline_*_daily) 请改用 scan_daily_partitioned:
+    库里有旧分片缺 date 列, 这里直读会把它填成 null, 行会在日期过滤里被丢掉。
+    """
     kwargs.setdefault("schema", DAILY_STORAGE_SCHEMA)
     kwargs.setdefault("cast_options", pl.ScanCastOptions(integer_cast="allow-float"))
     return scan_parquet_compat(source, **kwargs)
+
+
+def scan_daily_partitioned(source: Any, **kwargs: Any) -> pl.LazyFrame:
+    """读按 date= 分区的日K, 文件内缺 date 列时用目录名补齐。
+
+    kline_daily 里混着 part-hist-N / part-merged-N 这类旧分片: schema 只有
+    symbol + OHLCV, 日期只写在目录名上。按固定 schema 直读会被填成 null,
+    于是这些行既过不了日期过滤 (读取端静默丢行), 也过不了完整性校验
+    (修补/重建被自己的校验挡死)。hive 分区按目录名补列, 与 turnover_baseline
+    和回测读取路径口径一致; 路径里没有 key=value 目录时该选项不影响结果。
+    """
+    kwargs.setdefault("hive_partitioning", True)
+    return scan_daily_parquet(source, **kwargs)
 
 
 def scan_enriched_parquet(source: Any, **kwargs: Any) -> pl.LazyFrame:

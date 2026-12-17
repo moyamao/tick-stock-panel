@@ -413,3 +413,40 @@ def test_unknown_symbol_preserves_local_history_and_reports_zero_rows(monkeypatc
     stored = pl.concat([pl.read_parquet(p) for p in target.parent.glob("*.parquet")], how="diagonal_relaxed")
     assert set(stored["symbol"]) == {"000004.SZ", "000001.SZ"}
     assert_frame_equal(stored.filter(pl.col("symbol") == "000004.SZ").select(old.columns), old)
+
+
+# ── 配额/限流: 立刻中止, 不做逐只回退 ──────────────────────────────────
+def test_rate_limited_batch_aborts_instead_of_retrying_every_symbol(monkeypatch):
+    """批量接口被配额拒绝时, 逐只回退必然也失败, 必须立刻上抛。
+
+    2026-12-10 实测: 15:35 盘后管道批量接口 HTTP 429 后, 代码按 10 只一组继续
+    回退单标的, 5580 只 × 0.12s 的无效请求既拖长限流窗口, 又占着管道跑不了别的
+    分支, 当天日K因此没定稿 → 次日启动自检发现「停机前的盘中快照」。
+    """
+
+    def respond(request):
+        return httpx.Response(429, json={"code": 4001, "message": "User quota exceeded: rate_limited"})
+
+    client, calls = _http_client(monkeypatch, respond)
+    provider = _provider(monkeypatch, client)
+    try:
+        with pytest.raises(ProviderRequestError) as err:
+            provider._historical_batch_rows(["000001.SZ", "600519.SH"], DAY, DAY)
+    finally:
+        client.close()
+    assert "配额受限" in str(err.value)
+    # 只发了第一组就停: 没有逐只打到 historical
+    assert [r.url.path for r in calls] == ["/api/a-share/prices/historical-batch"]
+
+
+def test_envelope_quota_error_is_recognised_as_rate_limited():
+    """扶摇两种拒绝形态都要识别: HTTP 429 与信封 code=4001 quota exceeded。"""
+    http_429 = fc.FuyaoError("HTTP 429: /api/a-share/prices/historical-batch", status=429)
+    envelope = fc.FuyaoError(
+        "扶摇接口错误 code=4001: User quota exceeded: rate_limited (/api/a-share/prices/historical)",
+        code=4001,
+        api_message="User quota exceeded: rate_limited",
+    )
+    unknown = fc.FuyaoUnknownSymbolError("000004.SZ", "未知标的")
+    assert http_429.rate_limited and envelope.rate_limited
+    assert not unknown.rate_limited
