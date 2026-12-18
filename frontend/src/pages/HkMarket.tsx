@@ -11,13 +11,16 @@ import { fmtIndexPct, fmtPrice, MiniMetric, pctClass, scoreColor, SectionTitle }
 import type { OHLC } from '@/lib/chart-types'
 
 type RankTab = 'gainers' | 'losers' | 'turnover' | 'volume'
+/** 左侧列表卡片的页签: 四个榜单 + 速涨监控 (同宽同高, 共用一个表区) */
+type ListTab = RankTab | 'fast_rise'
 type ViewMode = 'intraday' | 'daily'
 
-const TABS: { id: RankTab; label: string }[] = [
+const TABS: { id: ListTab; label: string }[] = [
   { id: 'gainers', label: '涨幅榜' },
   { id: 'losers', label: '跌幅榜' },
   { id: 'turnover', label: '成交额榜' },
   { id: 'volume', label: '成交量榜' },
+  { id: 'fast_rise', label: '速涨' },
 ]
 
 const RANGES = [90, 180, 365] as const
@@ -1113,114 +1116,87 @@ function RankRow({ row, active, onSelect }: { row: HkQuoteRow; active: boolean; 
   )
 }
 
-/** 速涨监控（港股版）—— 对应 A 股「速涨」策略。
+/** 速涨监控（港股版）—— 对应 A 股「速涨」策略, 以页签形式与四个榜单共用左侧卡片。
  *
  * 口径与 A 股 fast_rise 同源：1 分钟窗口涨幅 >= 2%、当日涨跌幅 > -6%、跳过开盘
  * 前 5 分钟，同一只票 1 分钟内不重推、再涨 1 个点才提前补推、否则 3 分钟提醒。
- * 差异只有两处（页脚明示）：港股没有同花顺概念成分表，不做「板块内 >=2 只同时
+ * 差异只有两处（脚注明示）：港股没有同花顺概念成分表，不做「板块内 >=2 只同时
  * 拉升」的广度约束，改为全市场口径；流动性门槛按港元定为成交额 >= 2,000 万。
- * 数据由后端 hk-fast-rise 线程每 8 秒扫全市场腾讯批量报价，本卡 5 秒拉一次结果。
+ * 数据由后端 hk-fast-rise 线程每 8 秒扫全市场腾讯批量报价，前端 5 秒拉一次结果。
  */
-function FastRiseCard({ data, loading, onSelect }: {
+function fastRiseStatusText(data: HkFastRiseStatus | undefined) {
+  if (!data) return '加载中'
+  if (!data.session_active) return '非交易时段'
+  return data.warming ? '开盘预热中' : `监控中 · 每 ${data.poll_seconds} 秒`
+}
+
+function FastRiseTable({ data, loading, onSelect }: {
   data: HkFastRiseStatus | undefined
   loading: boolean
   onSelect: (symbol: string) => void
 }) {
   const events = data?.events ?? []
   const active = !!data?.session_active
-  const statusText = !data
-    ? '加载中'
-    : active
-      ? data.warming
-        ? '开盘预热中'
-        : `监控中 · 每 ${data.poll_seconds} 秒`
-      : '非交易时段'
-  return (
-    <section className="overflow-hidden rounded-lg border border-border bg-surface">
-      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 border-b border-border px-3 py-2">
-        <div className="flex flex-wrap items-baseline gap-x-2">
-          <span className="text-xs font-medium text-primary">速涨监控</span>
-          <span className="text-[10px] text-muted">
-            1 分钟急拉 ≥{data?.min_rise_pct ?? 2}% · 成交额 ≥{fmtHkd(data?.min_amount ?? 2e7)} · 全市场口径
-          </span>
-        </div>
-        <div className="flex items-center gap-2 text-[10px] text-muted">
-          <span className={`inline-flex items-center gap-1 ${active ? 'text-bull' : ''}`}>
-            <span className={`h-1.5 w-1.5 rounded-full ${active ? 'animate-pulse bg-bull' : 'bg-muted/50'}`} />
-            {statusText}
-          </span>
-          <span>今日 {data?.count ?? 0} 条</span>
-        </div>
+  if (!events.length) {
+    return (
+      <div className="px-3 py-4 text-center text-[11px] text-muted">
+        {loading
+          ? '加载中…'
+          : active
+            ? data?.warming
+              ? `开盘预热中：已采集 ${data?.polled ?? 0} 只，缓冲满 42 秒后开始判定`
+              : '今日暂无速涨信号'
+            : data?.count
+              ? '非交易时段 · 今日记录已保留'
+              : '非交易时段 · 交易时段 09:35-12:00 / 13:00-16:00 持续监控'}
       </div>
-      {data?.error && (
-        <div className="border-b border-warning/30 bg-warning/5 px-3 py-1 text-[10px] text-warning">
-          本轮报价拉取异常：{data.error}（下一轮自动重试）
-        </div>
-      )}
-      {events.length > 0 ? (
-        <div className="max-h-[232px] overflow-auto">
-          <table className="w-full border-collapse">
-            <thead className="sticky top-0 z-10 bg-surface">
-              <tr className="border-b border-border text-[10px] text-muted">
-                <th className="py-1.5 pl-3 pr-2 text-left font-normal">时间</th>
-                <th className="py-1.5 pr-2 text-left font-normal">代码</th>
-                <th className="py-1.5 pr-2 text-left font-normal">名称</th>
-                <th className="py-1.5 pr-2 text-right font-normal">1 分钟</th>
-                <th className="py-1.5 pr-2 text-right font-normal">当日</th>
-                <th className="py-1.5 pr-2 text-right font-normal">最新价</th>
-                <th className="py-1.5 pr-2 text-right font-normal">成交额</th>
-                <th className="py-1.5 pr-3 text-left font-normal">类型</th>
-              </tr>
-            </thead>
-            <tbody>
-              {events.map(e => (
-                <tr
-                  key={`${e.ts}-${e.symbol}`}
-                  onClick={() => onSelect(e.symbol)}
-                  className="cursor-pointer border-b border-border/60 text-xs last:border-0 hover:bg-elevated"
-                >
-                  <td className="py-1 pl-3 pr-2 font-mono text-[10px] text-muted">{e.time}</td>
-                  <td className="py-1 pr-2 font-mono font-medium text-primary">{e.symbol}</td>
-                  <td className="max-w-[10rem] truncate py-1 pr-2 text-secondary">{e.name || '—'}</td>
-                  <td className="py-1 pr-2 text-right font-mono font-semibold text-bull">
-                    {(e.window_ret * 100).toFixed(1)}%
-                  </td>
-                  <td className={`py-1 pr-2 text-right font-mono ${pctClass(e.change_pct)}`}>{fmtIndexPct(e.change_pct)}</td>
-                  <td className="py-1 pr-2 text-right font-mono text-secondary">{fmtPrice(e.price)}</td>
-                  <td className="py-1 pr-2 text-right font-mono text-muted">{fmtHkd(e.amount)}</td>
-                  <td className="whitespace-nowrap py-1 pr-3 text-[10px] text-muted">
-                    {e.day_kind}
-                    {e.tags.map(t => (
-                      <span key={t} className="ml-1 rounded bg-accent/10 px-1 text-[9.5px] text-accent">{t}</span>
-                    ))}
-                  </td>
-                </tr>
+    )
+  }
+  return (
+    <table className="w-full border-collapse">
+      <thead className="sticky top-0 z-10 bg-surface">
+        <tr className="border-b border-border text-[10px] text-muted">
+          <th className="py-1.5 pl-3 pr-2 text-left font-normal">时间</th>
+          <th className="py-1.5 pr-2 text-left font-normal">代码</th>
+          <th className="py-1.5 pr-2 text-left font-normal">名称</th>
+          <th className="py-1.5 pr-2 text-right font-normal">1 分钟</th>
+          <th className="py-1.5 pr-2 text-right font-normal">当日</th>
+          <th className="py-1.5 pr-2 text-right font-normal">最新价</th>
+          <th className="py-1.5 pr-2 text-right font-normal">成交额</th>
+          <th className="py-1.5 pr-3 text-left font-normal">类型</th>
+        </tr>
+      </thead>
+      <tbody>
+        {events.map(e => (
+          <tr
+            key={`${e.ts}-${e.symbol}`}
+            onClick={() => onSelect(e.symbol)}
+            className="cursor-pointer border-b border-border/60 text-xs last:border-0 hover:bg-elevated"
+          >
+            <td className="py-1 pl-3 pr-2 font-mono text-[10px] text-muted">{e.time}</td>
+            <td className="py-1 pr-2 font-mono font-medium text-primary">{e.symbol}</td>
+            <td className="max-w-[10rem] truncate py-1 pr-2 text-secondary">{e.name || '—'}</td>
+            <td className="py-1 pr-2 text-right font-mono font-semibold text-bull">
+              {(e.window_ret * 100).toFixed(1)}%
+            </td>
+            <td className={`py-1 pr-2 text-right font-mono ${pctClass(e.change_pct)}`}>{fmtIndexPct(e.change_pct)}</td>
+            <td className="py-1 pr-2 text-right font-mono text-secondary">{fmtPrice(e.price)}</td>
+            <td className="py-1 pr-2 text-right font-mono text-muted">{fmtHkd(e.amount)}</td>
+            <td className="whitespace-nowrap py-1 pr-3 text-[10px] text-muted">
+              {e.day_kind}
+              {e.tags.map(t => (
+                <span key={t} className="ml-1 rounded bg-accent/10 px-1 text-[9.5px] text-accent">{t}</span>
               ))}
-            </tbody>
-          </table>
-        </div>
-      ) : (
-        <div className="px-3 py-4 text-center text-[11px] text-muted">
-          {loading
-            ? '加载中…'
-            : active
-              ? data?.warming
-                ? `开盘预热中：已采集 ${data?.polled ?? 0} 只，缓冲满 42 秒后开始判定`
-                : '今日暂无速涨信号'
-              : data?.count
-                ? '非交易时段 · 今日记录已保留'
-                : '非交易时段 · 交易时段 09:35-12:00 / 13:00-16:00 持续监控'}
-        </div>
-      )}
-      <p className="border-t border-border px-3 py-1.5 text-[9.5px] leading-snug text-muted">
-        口径：最近 1 分钟涨幅 ≥{data?.min_rise_pct ?? 2}%（10 秒桶价格缓冲，每 {data?.poll_seconds ?? 8} 秒扫全市场腾讯批量报价）、当日涨跌幅 &gt; {data?.min_day_pct ?? -6}%、股价 ≥ HK${data?.min_price ?? 1}、当日成交额 ≥ {fmtHkd(data?.min_amount ?? 2e7)}；同一只票 1 分钟内不重推，再涨 1 个点才提前补推，否则 3 分钟提醒一次；单票上限 5 次/日、全天上限 40 条。港股没有同花顺概念成分数据，未做 A 股「板块内 ≥2 只同时拉升」的广度约束，为全市场口径；仅供盘中观察，不构成买卖信号。
-      </p>
-    </section>
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
   )
 }
 
 export default function HkMarket() {
-  const [tab, setTab] = useState<RankTab>('gainers')
+  const [tab, setTab] = useState<ListTab>('gainers')
   const [symbol, setSymbol] = useState('00700')
   const [days, setDays] = useState<number>(180)
   const [mode, setMode] = useState<ViewMode>('intraday')
@@ -1275,7 +1251,9 @@ export default function HkMarket() {
   const tickRow = tick.data?.rows[0]
 
   const data = overview.data
-  const rows = data?.rankings?.[tab] ?? []
+  const rows = tab === 'fast_rise' ? [] : data?.rankings?.[tab] ?? []
+  const fastRiseData = fastRise.data
+  const fastRiseActive = !!fastRiseData?.session_active
   const bars = useMemo(() => toOHLC(kline.data?.bars ?? []), [kline.data])
   const breadth = data?.breadth
   const sentiment = useMemo(() => computeSentiment(data), [data])
@@ -1349,12 +1327,6 @@ export default function HkMarket() {
           </div>
         </div>
 
-        <FastRiseCard
-          data={fastRise.data}
-          loading={fastRise.isLoading}
-          onSelect={setSymbol}
-        />
-
         {data?.degraded && !overview.error && (
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-warning/40 bg-warning/5 px-3 py-1.5 text-[11px] leading-snug">
             <span className="font-medium text-warning">部分区块取不到最新值</span>
@@ -1384,7 +1356,7 @@ export default function HkMarket() {
 
         <div className="grid gap-1 xl:grid-cols-12">
           <section className="overflow-hidden rounded-lg border border-border bg-surface xl:col-span-7">
-            <div className="flex items-center justify-between border-b border-border px-3 py-2">
+            <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
               <div className="flex gap-1">
                 {TABS.map(t => (
                   <button
@@ -1394,42 +1366,72 @@ export default function HkMarket() {
                     className={`rounded-md px-2 py-1 text-xs ${tab === t.id ? 'bg-elevated font-medium text-primary' : 'text-muted hover:text-secondary'}`}
                   >
                     {t.label}
+                    {t.id === 'fast_rise' && !!fastRiseData?.count && (
+                      <span className="ml-1 font-mono text-[10px] text-bull">{fastRiseData.count}</span>
+                    )}
                   </button>
                 ))}
               </div>
-              <span className="text-[10px] text-muted">已过滤股价 &lt; HK$1 或成交额 &lt; 200万港元（仅当日有成交）</span>
+              {tab === 'fast_rise' ? (
+                <span className="flex items-center gap-2 text-[10px] text-muted">
+                  <span className={`inline-flex items-center gap-1 ${fastRiseActive ? 'text-bull' : ''}`}>
+                    <span className={`h-1.5 w-1.5 rounded-full ${fastRiseActive ? 'animate-pulse bg-bull' : 'bg-muted/50'}`} />
+                    {fastRiseStatusText(fastRiseData)}
+                  </span>
+                </span>
+              ) : (
+                <span className="text-[10px] text-muted">已过滤股价 &lt; HK$1 或成交额 &lt; 200万港元（仅当日有成交）</span>
+              )}
             </div>
+            {tab === 'fast_rise' && fastRiseData?.error && (
+              <div className="border-b border-warning/30 bg-warning/5 px-3 py-1 text-[10px] text-warning">
+                本轮报价拉取异常：{fastRiseData.error}（下一轮自动重试）
+              </div>
+            )}
             <div className="max-h-[460px] overflow-auto">
-              <table className="w-full border-collapse">
-                <thead className="sticky top-0 z-10 bg-surface">
-                  <tr className="border-b border-border text-[10px] text-muted">
-                    <th className="py-1.5 pl-3 pr-2 text-left font-normal">代码</th>
-                    <th className="py-1.5 pr-2 text-left font-normal">名称</th>
-                    <th className="py-1.5 pr-2 text-right font-normal">最新价</th>
-                    <th className="py-1.5 pr-2 text-right font-normal">涨跌幅</th>
-                    <th className="py-1.5 pr-2 text-right font-normal">成交额</th>
-                    <th className="py-1.5 pr-3 text-right font-normal">成交量</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map(row => (
-                    <RankRow
-                      key={`${tab}-${row.symbol}`}
-                      row={row}
-                      active={row.symbol === symbol}
-                      onSelect={() => setSymbol(row.symbol)}
-                    />
-                  ))}
-                  {!rows.length && (
-                    <tr>
-                      <td colSpan={6} className="py-10 text-center text-xs text-muted">
-                        {overview.isLoading ? '加载中…' : '暂无数据'}
-                      </td>
+              {tab === 'fast_rise' ? (
+                <FastRiseTable
+                  data={fastRiseData}
+                  loading={fastRise.isLoading}
+                  onSelect={setSymbol}
+                />
+              ) : (
+                <table className="w-full border-collapse">
+                  <thead className="sticky top-0 z-10 bg-surface">
+                    <tr className="border-b border-border text-[10px] text-muted">
+                      <th className="py-1.5 pl-3 pr-2 text-left font-normal">代码</th>
+                      <th className="py-1.5 pr-2 text-left font-normal">名称</th>
+                      <th className="py-1.5 pr-2 text-right font-normal">最新价</th>
+                      <th className="py-1.5 pr-2 text-right font-normal">涨跌幅</th>
+                      <th className="py-1.5 pr-2 text-right font-normal">成交额</th>
+                      <th className="py-1.5 pr-3 text-right font-normal">成交量</th>
                     </tr>
-                  )}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {rows.map(row => (
+                      <RankRow
+                        key={`${tab}-${row.symbol}`}
+                        row={row}
+                        active={row.symbol === symbol}
+                        onSelect={() => setSymbol(row.symbol)}
+                      />
+                    ))}
+                    {!rows.length && (
+                      <tr>
+                        <td colSpan={6} className="py-10 text-center text-xs text-muted">
+                          {overview.isLoading ? '加载中…' : '暂无数据'}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              )}
             </div>
+            {tab === 'fast_rise' && (
+              <p className="border-t border-border px-3 py-1.5 text-[9.5px] leading-snug text-muted">
+                口径：最近 1 分钟涨幅 ≥{fastRiseData?.min_rise_pct ?? 2}%（10 秒桶价格缓冲，每 {fastRiseData?.poll_seconds ?? 8} 秒扫全市场腾讯批量报价）、当日涨跌幅 &gt; {fastRiseData?.min_day_pct ?? -6}%、股价 ≥ HK${fastRiseData?.min_price ?? 1}、当日成交额 ≥ {fmtHkd(fastRiseData?.min_amount ?? 2e7)}；同一只票 1 分钟内不重推，再涨 1 个点才提前补推，否则 3 分钟提醒一次；单票上限 5 次/日、全天上限 40 条。港股没有同花顺概念成分数据，未做 A 股「板块内 ≥2 只同时拉升」的广度约束，为全市场口径；仅供盘中观察，不构成买卖信号。
+              </p>
+            )}
           </section>
 
           <section className="rounded-lg border border-border bg-surface xl:col-span-5">
