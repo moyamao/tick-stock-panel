@@ -1315,18 +1315,6 @@ export default function HkMarket() {
           </div>
         </div>
 
-        <div className="grid gap-1 sm:grid-cols-2 xl:grid-cols-12">
-          <div className="h-full xl:col-span-4">
-            <TrendCard activity={data?.activity} narrow />
-          </div>
-          <div className="h-full xl:col-span-4">
-            <PositionCard p={data?.position} narrow />
-          </div>
-          <div className="h-full xl:col-span-4">
-            <MaCard rows={data?.index_ma} cons={data?.constituent} />
-          </div>
-        </div>
-
         {data?.degraded && !overview.error && (
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-warning/40 bg-warning/5 px-3 py-1.5 text-[11px] leading-snug">
             <span className="font-medium text-warning">部分区块取不到最新值</span>
@@ -1354,6 +1342,8 @@ export default function HkMarket() {
           </div>
         )}
 
+        {/* 实时行优先: 左侧榜单(含速涨页签) + 右侧分时/日K 直接放在第一屏,
+            点击榜单/速涨任意一行联动右侧标的; 趋势/位置/均线等慢变量下移。 */}
         <div className="grid gap-1 xl:grid-cols-12">
           <section className="overflow-hidden rounded-lg border border-border bg-surface xl:col-span-7">
             <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
@@ -1513,6 +1503,18 @@ export default function HkMarket() {
             </div>
           </section>
         </div>
+        <div className="grid gap-1 sm:grid-cols-2 xl:grid-cols-12">
+          <div className="h-full xl:col-span-4">
+            <TrendCard activity={data?.activity} narrow />
+          </div>
+          <div className="h-full xl:col-span-4">
+            <PositionCard p={data?.position} narrow />
+          </div>
+          <div className="h-full xl:col-span-4">
+            <MaCard rows={data?.index_ma} cons={data?.constituent} />
+          </div>
+        </div>
+
       </div>
     </div>
   )
