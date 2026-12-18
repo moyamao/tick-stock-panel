@@ -649,7 +649,10 @@ function DispatchCard({ d, wide = false }: {
             <div>
               {group.rows.map(r => (
                 <div key={r.symbol} className="flex items-baseline justify-between gap-1 text-[10px] leading-tight">
-                  <span className="truncate font-mono text-secondary">{r.symbol}</span>
+                  <span className="flex min-w-0 items-baseline gap-1" title={`${r.name || ''} ${r.symbol}`}>
+                    <span className="shrink-0 font-mono text-[9px] text-muted">{r.symbol}</span>
+                    <span className="truncate text-secondary">{r.name || '—'}</span>
+                  </span>
                   <span className="flex shrink-0 items-baseline gap-1">
                     <span className={`font-mono ${pctClass(r.pct)}`}>{fmtIndexPct(r.pct)}</span>
                     <span className="font-mono text-[9px] text-muted">
