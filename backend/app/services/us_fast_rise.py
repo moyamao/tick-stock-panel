@@ -279,7 +279,12 @@ class UsFastRiseMonitor:
             return []
         events: list[dict] = []
         for row in cand:
-            if len(events) >= TOP_N or state["count"] >= MAX_PUSH_PER_DAY:
+            # 全天上限 / 30 分钟滚动配额都在循环内判, 一轮推多条时不会溢出上限 (7→9)
+            if (
+                len(events) >= TOP_N
+                or state["count"] >= MAX_PUSH_PER_DAY
+                or len(recent) + len(events) >= MAX_PUSH_PER_30MIN
+            ):
                 break
             sym = row["symbol"]
             rec = state["symbols"].get(sym)

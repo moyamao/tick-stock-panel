@@ -239,3 +239,24 @@ def test_market_cap_gate_filters_micro_caps(state_path, monkeypatch):
     events = mon.evaluate(moved, now=_at(10, 1, 0))
     assert sorted(e["symbol"] for e in events) == ["EDGE", "NA"]
     assert mon.status()["min_market_cap"] == fr.MIN_MARKET_CAP == 5e8
+
+
+def test_30min_quota_strict_cap_no_overflow(state_path, monkeypatch):
+    """任意 30 分钟最多 8 条: 已推 7 条时一轮 2 只候选也只能推 1 条, 不溢出到 9。"""
+    monkeypatch.setattr(fr, "TOP_TURNOVER_N", 10)
+    now = _at(10, 1, 0)
+    times = [int((now - timedelta(seconds=30 * (i + 1))).timestamp()) for i in range(7)]
+    state_path.write_text(json.dumps({
+        "date": "2026-12-18", "symbols": {}, "count": 7, "times": times, "events": [],
+    }), encoding="utf-8")
+    mon = UsFastRiseMonitor(state_path=state_path)
+    base = [_row("AAA", 10.0, amount=5e7), _row("BBB", 10.0, amount=5e7)]
+    assert mon.evaluate(base, now=_at(10, 0, 0)) == []
+    moved = [_row("AAA", 10.3, amount=5e7), _row("BBB", 10.4, amount=5e7)]
+    events = mon.evaluate(moved, now=now)
+    assert len(events) == 1  # 只剩 1 个名额, 推涨幅最大的 BBB
+    assert events[0]["symbol"] == "BBB"
+    assert mon.status()["count"] == 8
+    # 配额满后整轮静默
+    assert mon.evaluate(moved, now=_at(10, 2, 0)) == []
+    assert mon.status()["count"] == 8

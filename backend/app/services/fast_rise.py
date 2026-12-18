@@ -248,7 +248,12 @@ class FastRiseMonitor:
         pushed = 0
 
         for leader in leaders.head(MAX_CONCEPTS_PER_ROUND).iter_rows(named=True):
-            if pushed >= TOP_N or state["count"] >= MAX_PUSH_PER_DAY:
+            # 30 分钟滚动配额在循环内也判: 一轮推多条时不会溢出上限 (7→9)
+            if (
+                pushed >= TOP_N
+                or state["count"] >= MAX_PUSH_PER_DAY
+                or len(recent) + pushed >= MAX_PUSH_PER_30MIN
+            ):
                 break
             concept = leader["concept"]
             last_concept_ts = int(state["concepts"].get(concept) or 0)
@@ -265,7 +270,11 @@ class FastRiseMonitor:
                 .to_dicts()
             )
             for row in rows:
-                if pushed >= TOP_N or state["count"] >= MAX_PUSH_PER_DAY:
+                if (
+                    pushed >= TOP_N
+                    or state["count"] >= MAX_PUSH_PER_DAY
+                    or len(recent) + pushed >= MAX_PUSH_PER_30MIN
+                ):
                     break
                 symbol = str(row["symbol"])
                 ret = float(row["window_ret"])
