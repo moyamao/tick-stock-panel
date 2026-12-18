@@ -250,3 +250,13 @@ def test_rank_gate_is_rank_based_not_absolute_amount(state_path, monkeypatch):
     assert events[0]["amount_rank"] == 2
     st = mon.status()
     assert st["turnover_cutoff"] == 2e7  # 第 3 名成交额即当前门槛
+
+
+def test_session_starts_at_second_minute_after_open():
+    """港股 09:30 开盘, 只跳过第 1 分钟: 09:31 起进入监控窗口, 12:00 午休, 13:00 复市。"""
+    assert fr._session_key(_at(9, 30, 0)) is None
+    assert fr._session_key(_at(9, 30, 59)) is None
+    assert fr._session_key(_at(9, 31, 0)) == "2026-12-18:0"
+    assert fr._session_key(_at(12, 0, 0)) == "2026-12-18:0"
+    assert fr._session_key(_at(12, 0, 1)) is None
+    assert fr._session_key(_at(13, 0, 0)) == "2026-12-18:1"

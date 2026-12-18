@@ -117,21 +117,21 @@ def test_slow_steady_rise_repushes_only_on_3min_interval(state_path):
     assert mon.status()["count"] == 2
 
 
-def test_session_boundaries_skip_open_5min_and_weekend(state_path):
-    """美股 09:30 开盘, 09:35 前不评估; 16:00 收盘后不评估; 周末不评估。"""
+def test_session_boundaries_skip_open_first_minute_and_weekend(state_path):
+    """美股 09:30 开盘, 只跳过第 1 分钟: 09:31 起评估; 16:00 收盘后不评估; 周末不评估。"""
     mon = UsFastRiseMonitor(state_path=state_path)
-    # 09:30-09:34 开盘脉冲: 不采样, 不出信号
+    # 09:30-09:31 开盘第 1 分钟: 不采样, 不出信号
     assert mon.evaluate([_row("AAA", 10.0)], now=_at(9, 30, 0)) == []
-    assert mon.evaluate([_row("AAA", 10.6)], now=_at(9, 34, 50)) == []
-    assert fr._session_key(_at(9, 34, 59)) is None  # 开盘前 5 分钟不算监控窗口
+    assert mon.evaluate([_row("AAA", 10.6)], now=_at(9, 30, 50)) == []
+    assert fr._session_key(_at(9, 30, 59)) is None  # 开盘第 1 分钟不算监控窗口
     # 16:01 收盘后: 不评估
     assert mon.evaluate([_row("AAA", 10.0)], now=_at(16, 1, 0)) == []
     # 周末: 不评估
     sat = datetime(2026, 12, 19, 10, 0, 0, tzinfo=US_TZ)
     assert fr._session_key(sat) is None
     assert mon.evaluate([_row("AAA", 10.0)], now=sat) == []
-    # 09:35 起进入监控窗口
-    assert fr._session_key(_at(9, 35, 0)) == "2026-12-18:0"
+    # 09:31 起进入监控窗口 (开盘第 2 分钟)
+    assert fr._session_key(_at(9, 31, 0)) == "2026-12-18:0"
     assert fr._session_key(_at(16, 0, 0)) == "2026-12-18:0"
     assert fr._session_key(_at(16, 1, 0)) is None
 

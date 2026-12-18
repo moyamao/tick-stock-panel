@@ -9,7 +9,7 @@ import polars as pl
 from app.services import fast_rise
 
 TZ = timezone(timedelta(hours=8))
-DAY = datetime(2026, 12, 4, 9, 40, tzinfo=TZ)   # 连续竞价内（09:35 起算）
+DAY = datetime(2026, 12, 4, 9, 40, tzinfo=TZ)   # 连续竞价内（09:31 起算）
 PREV_CLOSE = 10.0
 SYMBOLS = [f"00000{i}.SZ" for i in range(1, 7)]  # 6 只同概念，满足成员>=5
 
@@ -105,6 +105,21 @@ def test_outside_session_silent(tmp_path: Path) -> None:
     _feed(m, 3, _flat())
     burst = _burst(_flat(), {SYMBOLS[0]: 10.4, SYMBOLS[1]: 10.4})
     assert m.evaluate(_snap(burst), now=DAY.replace(hour=12, minute=0)) == []
+
+
+def test_session_starts_at_second_minute_after_open(tmp_path: Path) -> None:
+    """A 股 09:30 开盘, 只跳过开盘第 1 分钟: 09:31 起采样评估, 09:30 不出信号。"""
+    from datetime import time as dtime
+
+    from app.services.fast_rise import _in_session
+
+    assert _in_session(dtime(9, 30, 0)) is False
+    assert _in_session(dtime(9, 30, 59)) is False
+    assert _in_session(dtime(9, 31, 0)) is True
+    m = _monitor(tmp_path)
+    _feed(m, 3, _flat())
+    burst = _burst(_flat(), {SYMBOLS[0]: 10.4, SYMBOLS[1]: 10.4})
+    assert m.evaluate(_snap(burst), now=DAY.replace(hour=9, minute=30)) == []
 
 
 def test_one_minute_refresh_and_acceleration(tmp_path: Path) -> None:
