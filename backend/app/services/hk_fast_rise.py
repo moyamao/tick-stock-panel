@@ -13,10 +13,10 @@
 - **不做板块广度约束**：A 股速涨依赖同花顺概念成分表（ext_gn_ths），港股没有
   等价的免费概念/行业成分源，硬凑会引入错误分类；改为全市场口径 —— 任何一只
   港股满足窗口涨幅即算候选，按窗口涨幅取前 2 只。页面会明确标注这个差异；
-- 流动性门槛按港元动态设定：股价 >= HK$1、当日累计成交额 >= 8000 万港元 ×
-  日内成交额进度（早盘保底 2,000 万，收盘即 8000 万；港股成交额高度前置，硬卡
-  全天 8000 万会让上午几乎无信号），并且当日累计成交额排全市场 Top 300
-  （`TOP_TURNOVER_N`），滤掉小票几笔单拉出来的伪异动；
+- 流动性门槛按「实时成交额排名」设定：股价 >= HK$1，且触发时点当日累计成交额
+  排全市场 Top 220（`TOP_TURNOVER_N`）；实测 8000 万港元大致对应第 212~217 名
+  （12-15~12-18 四个交易日全市场日成交额，排名稳定），按名次取而不是按金额取，
+  早盘成交额少时门槛自动降低、放量日自动抬高，不会出现上午一刀切没信号；
 - 行情用腾讯批量报价（60 只/次，8 并发，约 2,900 只 ~1.3 秒/轮）；
   标的列表复用 hk_market 的全市场快照（东财/新浪/磁盘三级兜底）。
 
@@ -33,7 +33,6 @@ import time
 from collections import deque
 from datetime import datetime
 from datetime import time as dtime
-from itertools import pairwise
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -52,9 +51,8 @@ MIN_RISE = 0.02
 MIN_DAY_PCT = -6.0                # 当日涨跌幅（百分点）> -6%，崩盘票的技术性反抽不做
 DAY_UP = 0.0
 MIN_PRICE = 1.0
-MIN_AMOUNT = 2e7                  # 早盘保底门槛 (折算后低于此值时按 2,000 万港元)
-MIN_AMOUNT_FULL_DAY = 8e7         # 收盘水位: 当日成交额 >= 8,000 万港元 (按日内进度折算)
-TOP_TURNOVER_N = 300              # 当日累计成交额全市场排名 Top N (流动性闸门, 滤掉小票异动)
+MIN_AMOUNT = 1e7                  # 极低保底 (仅防快照不全时排名失真; 正常时段 Top N 门槛远高于此)
+TOP_TURNOVER_N = 220              # 当日累计成交额全市场排名 Top N (≈ 8,000 万港元, 12-15~12-18 实测 212~217 名)
 TAG_BIG_AMOUNT = 1e9              # 成交额 >= 10 亿港元标「大票」
 REFRESH_SECONDS = 60
 REPUSH_INTERVAL = 180
@@ -86,45 +84,6 @@ def in_session(now: datetime | None = None) -> bool:
     return _session_key(now or datetime.now(HK_TZ)) is not None
 
 
-# ── 日内成交额进度 (时间折算门槛用) ──────────────────────
-# 港股成交额高度前置: 开盘 5 分钟就做了全天的 ~9%, 10:00 已做 ~23%, 午收 ~50%。
-# 若全时段硬卡 8000 万, 早上 10 点前只有极少数大票能达标, 上午信号几乎清零。
-# 门槛 = 收盘水位 8000 万 × 当前累计成交额进度 (线性插值), 且不低于早盘保底
-# 2000 万 —— 等价于「按当前进度折算到全天的成交额 >= 8000 万」: 早盘只要求
-# 到当时为止该有的成交额, 越接近收盘越接近 8000 万 (16:00 正好 8000 万)。
-# 进度标定: stock.hk_intraday_curve 里 12-14~12-17 四个交易日 HSCEI 曲线累计
-# 占比的中位数; 分钟序号定义同 hk_curve_store: 09:30=0, 12:00=150, 13:01=151, 16:00=330。
-_PROGRESS_POINTS = (
-    (0, 0.0), (5, 0.094), (15, 0.159), (30, 0.231), (60, 0.344), (90, 0.426),
-    (120, 0.499), (150, 0.499), (151, 0.499), (181, 0.626), (211, 0.693),
-    (241, 0.765), (271, 0.831), (304, 0.913), (330, 1.0),
-)
-
-
-def _minute_seq(t: dtime) -> int:
-    """当日交易分钟序号: 09:30=0, 12:00=150, 13:01=151, 16:00=330。"""
-    m = t.hour * 60 + t.minute
-    if m <= 12 * 60:
-        return max(0, min(150, m - (9 * 60 + 30)))
-    return max(150, min(330, 150 + (m - 13 * 60)))
-
-
-def intraday_progress(now: datetime) -> float:
-    """当日累计成交额进度 0..1 (按标定节点线性插值; 午休/盘外夹到最近边界)。"""
-    seq = _minute_seq(now.time())
-    for (s0, p0), (s1, p1) in pairwise(_PROGRESS_POINTS):
-        if s0 <= seq <= s1:
-            if s1 == s0:
-                return p1
-            return p0 + (p1 - p0) * (seq - s0) / (s1 - s0)
-    return 1.0
-
-
-def amount_floor(now: datetime) -> float:
-    """当日成交额门槛: 8000 万 × 日内进度, 早盘保底 2000 万 (16:00 即 8000 万)。"""
-    return max(MIN_AMOUNT, MIN_AMOUNT_FULL_DAY * intraday_progress(now))
-
-
 class HkFastRiseMonitor:
     """带 10 秒桶价格缓冲的港股速涨监控器（纯逻辑，不触网，便于单测）。"""
 
@@ -140,6 +99,7 @@ class HkFastRiseMonitor:
         self._error: str | None = None
         self._running: bool = False
         self._last_poll_ts: float = 0.0
+        self._cutoff_amount: float = 0.0
 
     # ── 对外入口 ───────────────────────────────────────────
     def mark_running(self) -> None:
@@ -169,6 +129,7 @@ class HkFastRiseMonitor:
             cutoff, asc_amounts = fast_rise_rank.cutoff_and_rank(
                 (amount for _s, _p, _pct, amount, _n in snap), TOP_TURNOVER_N,
             )
+            self._cutoff_amount = cutoff
             self._feed(snap, now)
             retw = self._window_returns(snap, now)
             if not retw:
@@ -176,13 +137,12 @@ class HkFastRiseMonitor:
             if not self._ready_at:
                 self._ready_at = now.timestamp()
 
-            floor = amount_floor(now)
             cand: list[dict] = []
             for sym, price, pct, amount, name in snap:
                 ret = retw.get(sym)
                 if ret is None or ret < MIN_RISE:
                     continue
-                if price < MIN_PRICE or amount < floor:
+                if price < MIN_PRICE or amount < MIN_AMOUNT:
                     continue
                 if amount < cutoff:
                     continue
@@ -213,12 +173,10 @@ class HkFastRiseMonitor:
                 "window_minutes": WINDOW_MINUTES,
                 "min_rise_pct": round(MIN_RISE * 100, 1),
                 "min_day_pct": round(MIN_DAY_PCT, 1),
-                "min_amount": round(amount_floor(now)),
-                "min_amount_full_day": MIN_AMOUNT_FULL_DAY,
-                "min_amount_base": MIN_AMOUNT,
+                "min_amount": MIN_AMOUNT,
                 "min_price": MIN_PRICE,
                 "top_turnover_n": TOP_TURNOVER_N,
-                "amount_progress": round(intraday_progress(now), 4),
+                "turnover_cutoff": round(self._cutoff_amount),  # 上一轮 Top N 的实际成交额门槛 (港元)
                 "polled": self._polled,
                 "tracked": len(self._buf),
                 "warming": bool(session_active and not self._ready_at),

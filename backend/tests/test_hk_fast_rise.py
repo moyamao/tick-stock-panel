@@ -65,7 +65,7 @@ def test_emits_top2_sorted_and_applies_filters(state_path):
     base = [
         _row("AAA", 10.0, pct=1.0, amount=5e7),
         _row("BBB", 10.0, pct=-1.0, amount=1.5e9),
-        _row("CCC", 10.0, pct=2.0, amount=1e7),    # 成交额 < 2000万, 剔除
+        _row("CCC", 10.0, pct=2.0, amount=5e6),    # 成交额 < 1000万保底, 剔除
         _row("DDD", 10.0, pct=-8.0, amount=5e7),   # 当日跌幅 <= -6%, 剔除
         _row("EEE", 0.5, pct=5.0, amount=5e7),     # 股价 < HK$1, 剔除
     ]
@@ -74,7 +74,7 @@ def test_emits_top2_sorted_and_applies_filters(state_path):
     moved = [
         _row("AAA", 10.5, pct=1.0, amount=5e7),    # +5%
         _row("BBB", 10.25, pct=-1.0, amount=1.5e9),  # +2.5%
-        _row("CCC", 10.4, pct=2.0, amount=1e7),
+        _row("CCC", 10.4, pct=2.0, amount=5e6),
         _row("DDD", 10.5, pct=-8.0, amount=5e7),
         _row("EEE", 0.6, pct=5.0, amount=5e7),
     ]
@@ -162,10 +162,9 @@ def test_status_persists_events_across_instances(state_path):
     assert st["session_active"] is True
     assert st["scope"] == "market"
     assert st["min_rise_pct"] == 2.0
-    assert st["min_amount"] == 2e7  # 10:05 折算后低于保底, 按 2000 万
-    assert st["min_amount_full_day"] == 8e7
-    assert st["min_amount_base"] == 2e7
-    assert st["top_turnover_n"] == fr.TOP_TURNOVER_N == 300
+    assert st["min_amount"] == fr.MIN_AMOUNT == 1e7  # 极低保底, 真正把关的是成交额排名
+    assert st["top_turnover_n"] == fr.TOP_TURNOVER_N == 220  # ≈ 8000 万港元 (实测 212~217 名)
+    assert st["turnover_cutoff"] == 0  # 快照不足 N 只, 不设排名门槛
     assert st["events"][0]["symbol"] == "00700"
     assert st["events"][0]["name"] == "腾讯控股"
     assert st["events"][0]["window_ret"] == pytest.approx(0.03)
@@ -226,31 +225,28 @@ def test_turnover_top_n_gate_filters_low_ranked_movers(state_path, monkeypatch):
     assert events[0]["amount_rank"] == 2
 
 
-def test_intraday_progress_and_amount_floor_schedule():
-    assert fr.intraday_progress(_at(9, 35)) == pytest.approx(0.094, abs=1e-3)
-    assert fr.intraday_progress(_at(10, 0)) == pytest.approx(0.231, abs=1e-3)
-    assert fr.intraday_progress(_at(11, 30)) == pytest.approx(0.499, abs=1e-3)
-    assert fr.intraday_progress(_at(12, 30)) == pytest.approx(0.499, abs=1e-3)  # 午休持平
-    assert fr.intraday_progress(_at(13, 1)) == pytest.approx(0.499, abs=1e-3)
-    assert fr.intraday_progress(_at(16, 0)) == pytest.approx(1.0)
-    assert fr.amount_floor(_at(9, 35)) == 2e7  # 早盘保底 2000 万
-    assert fr.amount_floor(_at(11, 30)) == pytest.approx(8e7 * 0.499)
-    assert fr.amount_floor(_at(15, 1)) == pytest.approx(8e7 * 0.831)
-    assert fr.amount_floor(_at(16, 0)) == pytest.approx(8e7)  # 收盘水位 8000 万
-
-
-def test_amount_floor_rises_through_the_day(state_path):
-    """同一笔 3000 万成交额: 早盘(保底 2000 万)能过, 11:30(门槛约 3992 万)被挡。"""
+def test_rank_gate_is_rank_based_not_absolute_amount(state_path, monkeypatch):
+    """门槛看实时成交额排名而不是固定金额: 早盘成交额整体小, 排名够就放行。"""
+    monkeypatch.setattr(fr, "TOP_TURNOVER_N", 3)
     mon = HkFastRiseMonitor(state_path=state_path)
     base = [
-        _row("AAA", 10.0, pct=1.0, amount=3e7),  # 11:30 门槛 ~3992 万 → 不达标
-        _row("BBB", 10.0, pct=1.0, amount=5e7),  # 达标
+        _row("BIG1", 10.0, amount=3e7),   # 早盘: 全场都没到 8000 万
+        _row("AAA", 10.0, amount=2.5e7),  # 第 2 名, 放行 (远低于 8000 万)
+        _row("BIG3", 10.0, amount=2e7),   # 第 3 名 = 门槛
+        _row("LOW", 10.0, amount=1.5e7),  # 第 4 名 → 剔除
+        _row("TINY", 10.0, amount=9e6),   # 低于 1000 万极低保底
     ]
-    assert mon.evaluate(base, now=_at(11, 29, 0)) == []
-    assert mon.evaluate(base, now=_at(11, 29, 10)) == []
+    assert mon.evaluate(base, now=_at(9, 40, 0)) == []
+    assert mon.evaluate(base, now=_at(9, 40, 10)) == []
     moved = [
-        _row("AAA", 10.4, pct=1.0, amount=3e7),
-        _row("BBB", 10.4, pct=1.0, amount=5e7),
+        _row("BIG1", 10.0, amount=3e7),
+        _row("AAA", 10.5, amount=2.5e7),
+        _row("BIG3", 10.0, amount=2e7),
+        _row("LOW", 10.6, amount=1.5e7),
+        _row("TINY", 10.7, amount=9e6),
     ]
-    events = mon.evaluate(moved, now=_at(11, 30, 0))
-    assert [e["symbol"] for e in events] == ["BBB"]
+    events = mon.evaluate(moved, now=_at(9, 41, 0))
+    assert [e["symbol"] for e in events] == ["AAA"]
+    assert events[0]["amount_rank"] == 2
+    st = mon.status()
+    assert st["turnover_cutoff"] == 2e7  # 第 3 名成交额即当前门槛

@@ -1433,7 +1433,7 @@ export default function HkMarket() {
             </div>
             {activeTab === 'fast_rise' && (
               <p className="border-t border-border px-3 py-1.5 text-[9.5px] leading-snug text-muted">
-                口径：最近 1 分钟涨幅 ≥{fastRiseData?.min_rise_pct ?? 2}%（10 秒桶价格缓冲，每 {fastRiseData?.poll_seconds ?? 8} 秒扫全市场腾讯批量报价）、当日涨跌幅 &gt; {fastRiseData?.min_day_pct ?? -6}%、股价 ≥ HK${fastRiseData?.min_price ?? 1}、当日成交额 ≥ {fmtHkd(fastRiseData?.min_amount_full_day ?? 8e7)} × 日内成交额进度（早盘保底 {fmtHkd(fastRiseData?.min_amount_base ?? 2e7)}，当前约 {fmtHkd(fastRiseData?.min_amount ?? 8e7)}，收盘即 8000 万）且当日累计成交额全市场排名 Top {fastRiseData?.top_turnover_n ?? 300}；同一只票 1 分钟内不重推，再涨 1 个点才提前补推，否则 3 分钟提醒一次；单票上限 5 次/日、全天上限 40 条。港股没有同花顺概念成分数据，未做 A 股「板块内 ≥2 只同时拉升」的广度约束，为全市场口径；仅供盘中观察，不构成买卖信号。
+                口径：最近 1 分钟涨幅 ≥{fastRiseData?.min_rise_pct ?? 2}%（10 秒桶价格缓冲，每 {fastRiseData?.poll_seconds ?? 8} 秒扫全市场腾讯批量报价）、当日涨跌幅 &gt; {fastRiseData?.min_day_pct ?? -6}%、股价 ≥ HK${fastRiseData?.min_price ?? 1}，且当日累计成交额排全市场 Top {fastRiseData?.top_turnover_n ?? 220}（按实时成交额排名取，当前门槛约 {fmtHkd(fastRiseData?.turnover_cutoff || 8e7)}，全天水位约 8000 万）；同一只票 1 分钟内不重推，再涨 1 个点才提前补推，否则 3 分钟提醒一次；单票上限 5 次/日、全天上限 40 条。港股没有同花顺概念成分数据，未做 A 股「板块内 ≥2 只同时拉升」的广度约束，为全市场口径；仅供盘中观察，不构成买卖信号。
               </p>
             )}
           </section>
