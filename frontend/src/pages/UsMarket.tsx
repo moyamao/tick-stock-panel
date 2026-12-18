@@ -235,7 +235,7 @@ function SentimentCard({ sentiment }: { sentiment: ReturnType<typeof computeSent
       <SectionTitle
         icon={Sparkles}
         title="情绪雷达"
-        hint={`情绪评分 ${sentiment.score} · ${sentiment.label} · 悬停顶点看构成`}
+        hint={`情绪评分 ${sentiment.score} · ${sentiment.label}`}
       />
       <div className="flex flex-1 items-center justify-center">
         {/* w-full 包裹: 组件根节点宽度是 auto, 直接当 flex item 会让 svg 的 w-full 失去参照而塌缩 */}
@@ -264,9 +264,12 @@ function BreadthCard({ breadth }: { breadth: UsOverview['breadth'] | undefined }
   const dist = breadth.distribution ?? []
   const strongThreshold = breadth.strong_threshold ?? 3
   return (
-    <section className="flex h-full flex-col overflow-hidden rounded-card border border-border bg-surface/80 p-1.5">
+    <section
+      className="flex h-full flex-col overflow-hidden rounded-card border border-border bg-surface/80 p-1.5"
+      title="东财全部普通股（不含权证/ETF），后台每 90s 重算"
+    >
       {/* 与 A 股看板「涨跌分布 / 广度」同一套组件和层级:
-          8 档直方图 → 左跌右涨宽度条 → 平均/中位涨跌; 下面是占比/涨跌比/强弱势补充。 */}
+          8 档直方图 → 左跌右涨宽度条 → 平均/中位涨跌。 */}
       <SectionTitle icon={BarChart3} title="涨跌分布 / 广度" hint={`${breadth.total}只`} />
       {dist.length > 0 && <DistributionBars rows={dist} />}
       <div className="mt-2">
@@ -276,12 +279,12 @@ function BreadthCard({ breadth }: { breadth: UsOverview['breadth'] | undefined }
         <MiniMetric label="平均涨跌" value={fmtIndexPct(breadth.avg_pct)} cls={pctClass(breadth.avg_pct)} />
         <MiniMetric label="中位涨跌" value={fmtIndexPct(breadth.median_pct)} cls={pctClass(breadth.median_pct)} />
       </div>
-      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-secondary">
+      <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[10px] text-secondary">
         <span>
           上涨占比 <span className="font-mono font-semibold text-primary">{breadth.up_pct == null ? '—' : `${breadth.up_pct.toFixed(1)}%`}</span>
         </span>
         <span>
-          涨跌比 <span className="font-mono font-semibold text-primary">{ratio == null ? '—' : `${ratio.toFixed(2)} : 1`}</span>
+          涨跌比 <span className="font-mono font-semibold text-primary">{ratio == null ? '—' : `${ratio.toFixed(2)}:1`}</span>
         </span>
         {breadth.strong_up != null && breadth.strong_down != null && (
           <span title={`涨跌幅 ≥${strongThreshold}% / ≤−${strongThreshold}% 的个股家数`}>
@@ -294,9 +297,6 @@ function BreadthCard({ breadth }: { breadth: UsOverview['breadth'] | undefined }
           </span>
         )}
       </div>
-      <p className="mt-auto pt-1.5 text-[9.5px] leading-tight text-muted">
-        东财全部普通股（不含权证/ETF），后台每 90s 重算
-      </p>
     </section>
   )
 }
@@ -1192,19 +1192,17 @@ export default function UsMarket() {
         {/* 当日实时数据优先: 涨跌分布 / 情绪雷达 / 换手量比 / 成交量对比 —— 这四项
             全部随盘中数据变化, 放最显眼的一行。前两张与 A 股看板同款组件同款结构
             (直方图 + 宽度条 + 均/中位, 大雷达 + 中心评分), 便于两个市场对读。 */}
-        {/* 2xl 以下按 2×2 排: 涨跌分布直方图 8 档和雷达要 ~450px 宽才读得清
-            (3/12 的 280px 卡里档位标签会互相压住), 到 2xl 宽屏再回到一行四卡。 */}
-        <div className="grid gap-1 sm:grid-cols-2 2xl:grid-cols-12">
-          <div className="h-full 2xl:col-span-3">
+        <div className="grid gap-1 sm:grid-cols-2 xl:grid-cols-12">
+          <div className="h-full xl:col-span-3">
             <BreadthCard breadth={breadth} />
           </div>
-          <div className="h-full 2xl:col-span-3">
+          <div className="h-full xl:col-span-3">
             <SentimentCard sentiment={sentiment} />
           </div>
-          <div className="h-full 2xl:col-span-3">
+          <div className="h-full xl:col-span-3">
             <ActivityCard activity={data?.activity} />
           </div>
-          <div className="h-full 2xl:col-span-3">
+          <div className="h-full xl:col-span-3">
             <VolumeCard stats={data?.volume_stats} compact />
           </div>
         </div>
