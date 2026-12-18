@@ -3590,8 +3590,13 @@ export interface HkFastRiseStatus {
   min_day_pct: number
   min_amount: number
   min_price: number
+  /** 港股: 收盘水位门槛 (8000 万) 与早盘保底 (2000 万); 当前生效门槛是 min_amount */
+  min_amount_full_day?: number
+  min_amount_base?: number
   /** 当日累计成交额全市场排名门槛 (Top N) */
   top_turnover_n?: number
+  /** 港股: 当前日内成交额进度 0..1 */
+  amount_progress?: number
   polled: number
   tracked: number
   warming: boolean
