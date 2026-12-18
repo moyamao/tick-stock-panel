@@ -24,14 +24,20 @@ def _clear_cache(monkeypatch):
     monkeypatch.setattr(hk, "_fg_history_path", lambda: None)
     monkeypatch.setattr(hk, "_curve_history_path", lambda: None)
     monkeypatch.setattr(hk, "_fetch_curve_days", lambda code: {})
-    hk._curve_state.update(curves={}, days={}, errors={}, ts=0.0, **{"from": "", "to": ""})
+    monkeypatch.setattr(hk, "_curve_db_load", lambda limit_days=20: {})
+    monkeypatch.setattr(hk, "_curve_db_save", lambda days: True)
+    hk._curve_state.update(
+        curves={}, days={}, latest={}, errors={}, ts=0.0, **{"from": "", "to": ""}
+    )
     hk._cache.clear()
     hk._em_state.update(streak=0, until=0.0, cool=hk._EM_COOLDOWN)
     hk._position_state.update(pending=False, ts=0.0, value=None, error=None, progress=(0, 0))
     hk._const_state.update(pending=False, ts=0.0, value=None, error=None, progress=(0, 0))
     yield
     hk._cache.clear()
-    hk._curve_state.update(curves={}, days={}, errors={}, ts=0.0, **{"from": "", "to": ""})
+    hk._curve_state.update(
+        curves={}, days={}, latest={}, errors={}, ts=0.0, **{"from": "", "to": ""}
+    )
     hk._em_state.update(streak=0, until=0.0, cool=hk._EM_COOLDOWN)
     hk._position_state.update(pending=False, ts=0.0, value=None, error=None, progress=(0, 0))
     hk._const_state.update(pending=False, ts=0.0, value=None, error=None, progress=(0, 0))
@@ -748,6 +754,82 @@ def test_registers_more_days_into_history_and_takes_median(monkeypatch):
     assert state["curves"]["HSI"][0] == pytest.approx(0.35)  # 两日中位 = 均值
     assert "HSTECH" not in state["curves"]  # 仅 1 日, 未达 2 日门槛
     assert state["days"]["HSTECH"] == 1
+
+
+def test_refresh_curves_merges_db_ledger_and_writes_only_missing_days(monkeypatch):
+    """MySQL 账本比本地 JSON 全: 并入后补齐本地, 只把库里还没有的日期写回库。"""
+    local_saved: dict = {}
+    db_saved: dict = {}
+    db_hist = {
+        "HSI": {
+            "2026-12-15": [0.3] * 330 + [1.0],
+            "2026-12-16": [0.4] * 330 + [1.0],
+        },
+    }
+    fetched = {"HSI": {"2026-12-17": [0.5] * 330 + [1.0]}}
+
+    def fake_db_save(days):
+        db_saved.update(days)
+        return True
+
+    monkeypatch.setattr(hk, "_load_curve_history", lambda: {})
+    monkeypatch.setattr(hk, "_save_curve_history", lambda h: local_saved.update(h))
+    monkeypatch.setattr(hk, "_curve_db_load", lambda limit_days=20: db_hist)
+    monkeypatch.setattr(hk, "_curve_db_save", fake_db_save)
+    monkeypatch.setattr(hk, "_fetch_curve_days", lambda code: fetched.get(code, {}))
+
+    state = hk._refresh_curves()
+    assert state["days"]["HSI"] == 3
+    assert state["latest"]["HSI"] == "2026-12-17"
+    assert state["curves"]["HSI"][0] == pytest.approx(0.4)  # 15/16/17 三日中位
+    # 本地 JSON 补齐了账本里的两天
+    assert sorted(local_saved["HSI"]) == ["2026-12-15", "2026-12-16", "2026-12-17"]
+    # 只有库里没有的 12-17 被写回 MySQL (15/16 不重复写)
+    assert list(db_saved) == ["HSI"]
+    assert list(db_saved["HSI"]) == ["2026-12-17"]
+
+
+def test_refresh_curves_backfills_existing_local_history_to_db(monkeypatch):
+    """首次上线/断库期间: 本地 JSON 已有、MySQL 里还没有的日期要补写落库。"""
+    local = {
+        "HSI": {"2026-12-16": [0.4] * 330 + [1.0], "2026-12-17": [0.5] * 330 + [1.0]},
+        "HSTECH": {"2026-12-17": [0.6] * 330 + [1.0]},
+    }
+    db_saved: dict = {}
+    monkeypatch.setattr(hk, "_load_curve_history", lambda: {k: dict(v) for k, v in local.items()})
+    monkeypatch.setattr(hk, "_save_curve_history", lambda h: None)
+    monkeypatch.setattr(hk, "_curve_db_load", lambda limit_days=20: {})
+    monkeypatch.setattr(hk, "_curve_db_save", lambda days: db_saved.update(days) or True)
+
+    state = hk._refresh_curves()
+    assert sorted(db_saved["HSI"]) == ["2026-12-16", "2026-12-17"]
+    assert list(db_saved["HSTECH"]) == ["2026-12-17"]
+    assert state["days"]["HSI"] == 2
+
+
+def test_refresh_curves_force_bypasses_ttl(monkeypatch):
+    """采集线程用 force=True 绕过 30 分钟 TTL, 当天样本齐了 latest 要更新。"""
+    fetched_calls: list[str] = []
+
+    def fake_fetch(code):
+        fetched_calls.append(code)
+        return {"2026-12-18": [0.5] * 330 + [1.0]} if code == "HSI" else {}
+
+    fresh = [0.5] * 330 + [1.0]
+    hk._curve_state.update(
+        curves={"HSI": fresh, "HSTECH": fresh, "HSCEI": fresh},
+        days={"HSI": 2, "HSTECH": 2, "HSCEI": 2},
+        latest={"HSI": "2026-12-17", "HSTECH": "2026-12-17", "HSCEI": "2026-12-17"},
+        errors={}, ts=hk.time.time(), **{"from": "2026-12-16", "to": "2026-12-17"},
+    )
+    monkeypatch.setattr(hk, "_load_curve_history", lambda: {})
+    monkeypatch.setattr(hk, "_save_curve_history", lambda h: None)
+    monkeypatch.setattr(hk, "_fetch_curve_days", fake_fetch)
+    state = hk._refresh_curves()  # 未过 TTL, 不重拉
+    assert fetched_calls == []
+    state = hk._refresh_curves(force=True)
+    assert sorted(fetched_calls) == ["HSCEI", "HSI", "HSTECH"]
+    assert state["latest"]["HSI"] == "2026-12-18"
 
 
 def test_fear_greed_volume_dim_does_not_double_scale_when_curve_used(monkeypatch):

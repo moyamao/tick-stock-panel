@@ -1418,6 +1418,7 @@ _curve_lock = threading.Lock()
 _curve_state: dict[str, Any] = {
     "curves": {},      # code -> [0..330] 典型累计占比
     "days": {},        # code -> 样本天数
+    "latest": {},      # code -> 最新样本日期 (采集线程判断当日是否已入库)
     "from": "",
     "to": "",
     "errors": {},
@@ -1568,43 +1569,110 @@ def _fetch_curve_days(code: str) -> dict[str, list[float]]:
     return _parse_curve_days(trends)
 
 
-def _refresh_curves() -> dict[str, Any]:
-    """拉取/合并/汇总日内曲线; 30 分钟 TTL, 失败保留上次或历史文件。"""
+def _curve_db_load(limit_days: int) -> dict[str, dict[str, list[float]]]:
+    """从 MySQL 账本读历史曲线样本; 失败/未配置返回 {} (本地 JSON 兜底)。"""
+    try:
+        from app.services import hk_curve_store
+
+        return hk_curve_store.load_curve_days(limit_days)
+    except Exception as exc:  # noqa: BLE001 - 落库是增强, 失败不影响看盘
+        logger.debug("hk_market: 读取曲线库失败 (%s)", exc)
+        return {}
+
+
+def _curve_db_save(days: dict[str, dict[str, list[float]]]) -> bool:
+    """把新样本幂等写入 MySQL 账本 (全部历史保留, 不受本地 20 日窗口裁剪)。"""
+    try:
+        from app.services import hk_curve_store
+
+        ok = hk_curve_store.save_curve_days(days)
+        if not ok:
+            logger.debug("hk_market: 曲线样本落库未成功, 下次刷新重试")
+        return ok
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("hk_market: 曲线样本落库异常 (%s)", exc)
+        return False
+
+
+def _fetch_curves_all() -> tuple[dict[str, dict[str, list[float]]], dict[str, str]]:
+    """并发拉三个指数的 trends2; 单个失败只记错误, 用已有历史继续。"""
+    fetched: dict[str, dict[str, list[float]]] = {}
+    errors: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=len(_CURVE_SECIDS)) as pool:
+        futures = {code: pool.submit(_fetch_curve_days, code) for code in _CURVE_SECIDS}
+        for code, fut in futures.items():
+            try:
+                fetched[code] = fut.result()
+            except Exception as exc:  # noqa: BLE001 - 单个指数失败用历史样本
+                errors[code] = str(exc)
+    return fetched, errors
+
+
+def _refresh_curves(force: bool = False) -> dict[str, Any]:
+    """拉取/合并/汇总日内曲线; 30 分钟 TTL, 失败保留上次或历史。
+
+    数据流: 本地 JSON (20 日窗口缓存) + MySQL 账本 (全量历史) 取并集 →
+    东财 trends2 补最近 5 日增量 → 新日期同时写回两处。
+    """
     state = _curve_state
     ttl = _CURVE_TTL if state["curves"] else _CURVE_RETRY
-    if state["ts"] and time.time() - state["ts"] < ttl:
+    if not force and state["ts"] and time.time() - state["ts"] < ttl:
         return state
     with _curve_lock:
         ttl = _CURVE_TTL if state["curves"] else _CURVE_RETRY
-        if state["ts"] and time.time() - state["ts"] < ttl:
+        if not force and state["ts"] and time.time() - state["ts"] < ttl:
             return state
-        history = _load_curve_history()
+        local = _load_curve_history()
+        history: dict[str, dict[str, list[float]]] = {c: dict(d) for c, d in local.items()}
         changed = False
-        errors: dict[str, str] = {}
-        for code in _CURVE_SECIDS:
-            try:
-                fetched = _fetch_curve_days(code)
-            except Exception as exc:  # noqa: BLE001 - 单个指数失败用历史样本
-                errors[code] = str(exc)
-                continue
+
+        # 1) 并入 MySQL 账本 (比本地 JSON 全, 重启/清缓存后靠它恢复)
+        db_hist = _curve_db_load(_CURVE_MAX_DAYS)
+        db_keys = {(c, d) for c, per_day in db_hist.items() for d in per_day}
+        for code, per_day in db_hist.items():
+            bucket = history.setdefault(code, {})
+            for date, curve in per_day.items():
+                if date not in bucket:
+                    bucket[date] = curve
+                    changed = True
+
+        # 2) 东财 trends2 补最近 5 日 (本地缺的才加)
+        fetched_all, errors = _fetch_curves_all()
+        for code, fetched in fetched_all.items():
             bucket = history.setdefault(code, {})
             for date, curve in fetched.items():
                 if date not in bucket:
                     bucket[date] = curve
                     changed = True
+
+        # 3) 裁到 20 日窗口 (只裁本地/内存; MySQL 账本保留全部历史)
+        for code in list(history):
+            bucket = history[code]
             keep = sorted(bucket)[-_CURVE_MAX_DAYS:]
             if len(bucket) > len(keep):
                 history[code] = {d: bucket[d] for d in keep}
                 changed = True
+
         if changed:
             _save_curve_history(history)
+        # 4) 补写账本: 本地/内存里有、MySQL 里还没有的日期 (含首次上线时的存量回填)
+        pending: dict[str, dict[str, list[float]]] = {}
+        for code, per_day in history.items():
+            for date, curve in per_day.items():
+                if (code, date) not in db_keys:
+                    pending.setdefault(code, {})[date] = curve
+        if pending:
+            _curve_db_save(pending)
 
         curves: dict[str, list[float]] = {}
         days: dict[str, int] = {}
+        latest: dict[str, str] = {}
         dates: list[str] = []
         for code, bucket in history.items():
             keys = sorted(bucket)[-_CURVE_MAX_DAYS:]
             days[code] = len(keys)
+            if keys:
+                latest[code] = keys[-1]
             if len(keys) < _CURVE_MIN_DAYS:
                 continue
             arrays = [bucket[d] for d in keys]
@@ -1616,11 +1684,52 @@ def _refresh_curves() -> dict[str, Any]:
         state.update(
             curves=curves,
             days=days,
+            latest=latest,
             **{"from": min(dates) if dates else "", "to": max(dates) if dates else ""},
             errors=errors,
             ts=time.time(),
         )
         return state
+
+
+# ===== 每日自动采集: 进程常驻即可自动积累曲线样本并落库 =====
+_COLLECTOR_INTERVAL = 300.0
+_collector_started = False
+_collector_lock = threading.Lock()
+
+
+def _curve_collector_loop() -> None:
+    """港股收盘后 (16:00 起) 每 5 分钟检查一次当日样本是否已入库, 齐了当天就收工。
+
+    东财 trends2 每次返回最近 5 日, 所以偶尔漏一天次日也能补回来; 这里只负责
+    「服务开着就当天落库」, 不依赖有人打开看盘页面。
+    """
+    last_ok = ""
+    while True:
+        time.sleep(_COLLECTOR_INTERVAL)
+        try:
+            now = datetime.now(HK_TZ)
+            if now.weekday() >= 5 or now.hour < 16:
+                continue
+            today = now.strftime("%Y-%m-%d")
+            if last_ok == today:
+                continue
+            state = _refresh_curves(force=True)
+            if all(state["latest"].get(code) == today for code in _CURVE_SECIDS):
+                last_ok = today
+                logger.info("hk_market: 曲线样本 %s 已入库 (账本 %s 日)", today, state["days"])
+        except Exception as exc:  # noqa: BLE001 - 采集线程绝不能退出
+            logger.debug("hk_market: 曲线采集循环异常 (%s)", exc)
+
+
+def start_curve_collector() -> None:
+    """启动每日曲线采集后台线程 (幂等)。"""
+    global _collector_started
+    with _collector_lock:
+        if _collector_started:
+            return
+        _collector_started = True
+    threading.Thread(target=_curve_collector_loop, name="hk-curve-collector", daemon=True).start()
 
 
 def _curve_meta(state: dict[str, Any] | None = None) -> dict:
@@ -1635,6 +1744,7 @@ def _curve_meta(state: dict[str, Any] | None = None) -> dict:
         "days_by_index": dict(state["days"]),
         "available": bool(state["curves"]),
         "source": "eastmoney_trends2",
+        "storage": "mysql+json",  # MySQL 账本全量历史 + 本地 JSON 20 日缓存
         "errors": dict(state["errors"]),
     }
 
@@ -2450,9 +2560,13 @@ def overview() -> dict:
 
 
 def warm_up() -> None:
-    """启动预热: 全市场快照 (~1.5s) + 指数, 失败静默。"""
+    """启动预热: 全市场快照 (~1.5s) + 指数 + 曲线账本/当日样本, 失败静默。"""
     try:
         indices()
         _all_market_rows()
     except Exception as exc:  # noqa: BLE001 - 预热失败不影响服务
         logger.debug("hk_market: 预热跳过 (%s)", exc)
+    try:
+        _refresh_curves()
+    except Exception as exc:  # noqa: BLE001 - 曲线预热失败不影响看盘
+        logger.debug("hk_market: 曲线预热跳过 (%s)", exc)

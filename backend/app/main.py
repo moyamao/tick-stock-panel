@@ -79,6 +79,12 @@ async def _application_lifespan(app: FastAPI):
 
     _threading.Thread(target=_prewarm_us_market, name="us-market-prewarm", daemon=True).start()
     _threading.Thread(target=_prewarm_hk_market, name="hk-market-prewarm", daemon=True).start()
+    try:
+        from app.services import hk_market
+
+        hk_market.start_curve_collector()
+    except Exception as exc:  # noqa: BLE001 - 采集线程起不来不影响服务
+        logger.debug("hk curve collector start skipped: %s", exc)
     async with run_application_lifespan(
         app,
         data_store_cls=DataStore,

@@ -37,6 +37,8 @@ dependencies = [
     "pyyaml>=6.0",
     "packaging>=24.0",          # 外部插件版本与依赖兼容范围
     "python-dotenv>=1.0",
+    # 港股日内成交额曲线样本落库 (MySQL stock.hk_intraday_curve, 见 hk_curve_store.py)
+    "pymysql>=1.1",
     # AI(可选,但默认装上)
     "openai>=1.66",               # OpenAI 兼容适配器复用 openai SDK; 1.66+ 提供 Responses API
     "httpx>=0.27",
