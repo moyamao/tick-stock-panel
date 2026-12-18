@@ -1,0 +1,196 @@
+"""港股速涨监控的纯逻辑测试 (不触网)。"""
+
+from __future__ import annotations
+
+import json
+import math
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from app.services import hk_fast_rise as fr
+from app.services.hk_fast_rise import HK_TZ, HkFastRiseMonitor
+
+
+def _at(h: int, m: int, s: int = 0) -> datetime:
+    """周五 2026-12-18 的香港时间。"""
+    return datetime(2026, 12, 18, h, m, s, tzinfo=HK_TZ)
+
+
+def _row(symbol: str, price: float, *, pct: float = 1.0, amount: float = 5e7,
+         name: str | None = None) -> dict:
+    return {
+        "symbol": symbol, "name": name or f"票{symbol}", "price": price,
+        "change_pct": pct, "amount": amount,
+    }
+
+
+@pytest.fixture(autouse=True)
+def _fixed_clock(monkeypatch):
+    """status() 内部取 datetime.now(): 固定到当日 10:05 (交易时段) 便于断言。"""
+    class _FixedDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return _at(10, 5, 0)
+
+    monkeypatch.setattr(fr, "datetime", _FixedDT)
+
+
+@pytest.fixture()
+def state_path():
+    with tempfile.TemporaryDirectory() as td:
+        yield Path(td) / "fast_rise_state.json"
+
+
+def test_no_signal_before_window_history_ready(state_path):
+    mon = HkFastRiseMonitor(state_path=state_path)
+    assert mon.status()["warming"] is True
+    rows = [_row("00700", 10.0), _row("00005", 10.0)]
+    assert mon.evaluate(rows, now=_at(10, 0, 0)) == []
+    # 20 秒后直接拉 3%: 历史只有 20 秒 (<42 秒), 不能当作 1 分钟拉升
+    jumped = [_row("00700", 10.3), _row("00005", 10.0)]
+    assert mon.evaluate(jumped, now=_at(10, 0, 20)) == []
+    assert mon.status()["warming"] is True
+    # 50 秒后历史已达到 42 秒门槛, 窗口涨幅按最早价 10.0 起算 → 出信号
+    ev = mon.evaluate(jumped, now=_at(10, 0, 50))
+    assert [e["symbol"] for e in ev] == ["00700"]
+    assert ev[0]["window_ret"] == pytest.approx(0.03)
+    assert mon.status()["warming"] is False
+
+
+def test_emits_top2_sorted_and_applies_filters(state_path):
+    mon = HkFastRiseMonitor(state_path=state_path)
+    base = [
+        _row("AAA", 10.0, pct=1.0, amount=5e7),
+        _row("BBB", 10.0, pct=-1.0, amount=1.5e9),
+        _row("CCC", 10.0, pct=2.0, amount=1e7),    # 成交额 < 2000万, 剔除
+        _row("DDD", 10.0, pct=-8.0, amount=5e7),   # 当日跌幅 <= -6%, 剔除
+        _row("EEE", 0.5, pct=5.0, amount=5e7),     # 股价 < HK$1, 剔除
+    ]
+    assert mon.evaluate(base, now=_at(10, 0, 0)) == []
+    assert mon.evaluate(base, now=_at(10, 0, 10)) == []
+    moved = [
+        _row("AAA", 10.5, pct=1.0, amount=5e7),    # +5%
+        _row("BBB", 10.25, pct=-1.0, amount=1.5e9),  # +2.5%
+        _row("CCC", 10.4, pct=2.0, amount=1e7),
+        _row("DDD", 10.5, pct=-8.0, amount=5e7),
+        _row("EEE", 0.6, pct=5.0, amount=5e7),
+    ]
+    events = mon.evaluate(moved, now=_at(10, 1, 0))
+    assert [e["symbol"] for e in events] == ["AAA", "BBB"]  # 按窗口涨幅降序, 最多 2 只
+    first, second = events
+    assert first["window_ret"] == pytest.approx(0.05)
+    assert first["day_kind"] == "强势延续"
+    assert first["tags"] == []
+    assert second["window_ret"] == pytest.approx(0.025, abs=1e-4)
+    assert second["day_kind"] == "超跌反弹"
+    assert second["tags"] == ["大票"]  # 成交额 >= 10 亿港元
+    assert first["time"] == "10:01:00"
+    assert first["price"] == 10.5
+    assert isinstance(first["amount"], (int, float))
+
+
+def test_no_repush_within_60s_and_acceleration_repush(state_path):
+    mon = HkFastRiseMonitor(state_path=state_path)
+    # 10:00:00-10:00:50 横盘 10.0 (建立窗口)
+    for s in range(0, 60, 10):
+        assert mon.evaluate([_row("AAA", 10.0)], now=_at(10, 0, 0) + timedelta(seconds=s)) == []
+    # 10:01:00 拉到 10.30 (+3%) → 首次触发
+    ev1 = mon.evaluate([_row("AAA", 10.3)], now=_at(10, 1, 0))
+    assert len(ev1) == 1 and ev1[0]["window_ret"] == pytest.approx(0.03)
+    # 10:01:10-10:01:50 同一价位: 窗口涨幅仍 3% 但 1 分钟内不重推
+    for s in range(10, 60, 10):
+        assert mon.evaluate([_row("AAA", 10.3)], now=_at(10, 1, 0) + timedelta(seconds=s)) == []
+    # 10:02:00 窗口基准变成 10:01:00 的 10.30; 再拉到 10.75 (+4.37%, 比上次高 1.37 个点)
+    ev2 = mon.evaluate([_row("AAA", 10.75)], now=_at(10, 2, 0))
+    assert len(ev2) == 1
+    assert ev2[0]["window_ret"] == pytest.approx(10.75 / 10.3 - 1, abs=1e-4)
+    assert mon.status()["count"] == 2
+
+
+def test_slow_steady_rise_repushes_only_on_3min_interval(state_path):
+    """匀速 2%/分钟 上涨: 窗口收益一直 ~2% 没有「加速」, 只能每 3 分钟提醒一次。"""
+    mon = HkFastRiseMonitor(state_path=state_path)
+    t0 = _at(10, 0, 0)
+    events: list[dict] = []
+    for s in range(0, 241, 10):
+        price = 10.0 * math.exp(0.02 * s / 60.0)
+        events += mon.evaluate([_row("AAA", price)], now=t0 + timedelta(seconds=s))
+    assert [e["time"] for e in events] == ["10:01:00", "10:04:00"]
+    assert mon.status()["count"] == 2
+
+
+def test_lunch_break_clears_buffer(state_path):
+    mon = HkFastRiseMonitor(state_path=state_path)
+    assert mon.evaluate([_row("AAA", 10.0)], now=_at(11, 59, 0)) == []
+    assert mon.evaluate([_row("AAA", 10.0)], now=_at(11, 59, 30)) == []
+    # 午间休市: 不评估, 不出信号
+    assert mon.evaluate([_row("AAA", 10.6)], now=_at(12, 30, 0)) == []
+    # 13:00 下午开盘: 缓冲已清空, 不能拿上午收盘价当 1 分钟基准
+    assert mon.evaluate([_row("AAA", 10.6)], now=_at(13, 0, 10)) == []
+    assert mon.status()["warming"] is True
+
+
+def test_day_limit_blocks_further_events(state_path):
+    mon = HkFastRiseMonitor(state_path=state_path)
+    state_path.write_text(json.dumps({
+        "date": "2026-12-18", "symbols": {}, "count": fr.MAX_PUSH_PER_DAY,
+        "times": [], "events": [],
+    }), encoding="utf-8")
+    assert mon.evaluate([_row("AAA", 10.0)], now=_at(10, 0, 0)) == []
+    events = mon.evaluate([_row("AAA", 10.5)], now=_at(10, 1, 0))
+    assert events == []
+    assert mon.status()["count"] == fr.MAX_PUSH_PER_DAY
+
+
+def test_status_persists_events_across_instances(state_path):
+    mon = HkFastRiseMonitor(state_path=state_path)
+    assert mon.evaluate([_row("00700", 10.0, pct=0.5, amount=2e8)], now=_at(10, 0, 0)) == []
+    events = mon.evaluate(
+        [_row("00700", 10.3, pct=0.5, amount=2e8, name="腾讯控股")], now=_at(10, 1, 0)
+    )
+    assert len(events) == 1
+    # 新实例 (模拟后端重启) 读同一份落盘状态
+    again = HkFastRiseMonitor(state_path=state_path)
+    st = again.status()
+    assert st["count"] == 1
+    assert st["date"] == "2026-12-18"
+    assert st["session_active"] is True
+    assert st["scope"] == "market"
+    assert st["min_rise_pct"] == 2.0
+    assert st["min_amount"] == 2e7
+    assert st["events"][0]["symbol"] == "00700"
+    assert st["events"][0]["name"] == "腾讯控股"
+    assert st["events"][0]["window_ret"] == pytest.approx(0.03)
+    assert st["events"][0]["day_kind"] == "强势延续"
+    # 落盘的是别的日期: 当日按空白状态处理
+    state_path.write_text(json.dumps({
+        "date": "2026-12-17", "symbols": {}, "count": 9, "times": [], "events": [],
+    }), encoding="utf-8")
+    assert again.status()["count"] == 0
+
+
+def test_fetch_quotes_maps_tencent_fields(monkeypatch):
+    monkeypatch.setattr(fr.hk_market, "_all_market_rows", lambda: [
+        {"f12": "00700"}, {"f12": "00005"}, {"f12": "00700"}, {"f12": ""},
+    ])
+    seen_codes: list[str] = []
+
+    def fake_batch(codes):
+        seen_codes.extend(codes)
+        return {
+            "00700": {"f2": 340.8, "f3": -0.35, "f6": 2.2e9, "f14": "腾讯控股"},
+            "00005": {"f2": None, "f3": 1.0, "f6": 1.0, "f14": "汇丰控股"},
+        }
+
+    monkeypatch.setattr(fr.hk_market, "_tx_quote_batches", fake_batch)
+    rows = fr._fetch_quotes()
+    assert seen_codes == ["00700", "00005"]  # 去重保序
+    assert len(rows) == 1
+    assert rows[0]["symbol"] == "00700"
+    assert rows[0]["name"] == "腾讯控股"
+    assert rows[0]["price"] == 340.8
+    assert rows[0]["change_pct"] == -0.35
+    assert rows[0]["amount"] == 2.2e9

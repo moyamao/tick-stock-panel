@@ -9,7 +9,7 @@ import logging
 
 from fastapi import APIRouter, HTTPException, Query
 
-from app.services import hk_market
+from app.services import hk_fast_rise, hk_market
 
 logger = logging.getLogger(__name__)
 
@@ -78,3 +78,9 @@ def hk_tick(symbols: str = Query(..., min_length=1, max_length=512)) -> dict:
     if not rows:
         raise HTTPException(status_code=503, detail="实时报价不可用")
     return {"rows": rows, "as_of": hk_market.market_state()}
+
+
+@router.get("/fast_rise")
+def hk_fast_rise_view() -> dict:
+    """港股速涨监控: 最近 1 分钟急拉 >=2% 的个股 (全市场口径, 后台每 8 秒采样)。"""
+    return hk_fast_rise.status()

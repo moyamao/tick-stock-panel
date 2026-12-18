@@ -3561,6 +3561,44 @@ export interface HkIntraday extends Omit<UsIntraday, 'market'> {
 
 export type HkTick = UsTick
 
+/** 港股速涨 (1 分钟急拉 >=2%, 全市场口径) 单条触发记录 */
+export interface HkFastRiseEvent {
+  ts: number
+  time: string
+  symbol: string
+  name: string
+  price: number
+  /** 最近 1 分钟窗口涨幅 (小数, 0.03 = +3%) */
+  window_ret: number
+  /** 当日涨跌幅 (百分点, 与港股行情口径一致) */
+  change_pct: number
+  amount: number
+  day_kind: string
+  tags: string[]
+  window_minutes: number
+}
+
+export interface HkFastRiseStatus {
+  date: string
+  running: boolean
+  session_active: boolean
+  poll_seconds: number
+  window_minutes: number
+  min_rise_pct: number
+  min_day_pct: number
+  min_amount: number
+  min_price: number
+  polled: number
+  tracked: number
+  warming: boolean
+  updated_at: string
+  last_poll_ts: number
+  count: number
+  events: HkFastRiseEvent[]
+  error: string | null
+  scope: string
+}
+
 // ===== API surface =====
 function listQuoteParams(extColumns?: string, includeEvents = false, asOf?: string): string {
   const params = new URLSearchParams()
@@ -3587,6 +3625,7 @@ export const api = {
     ),
 
   hkOverview: () => request<HkOverview>('/api/hk/overview', { quiet: true }),
+  hkFastRise: () => request<HkFastRiseStatus>('/api/hk/fast_rise', { quiet: true }),
   hkKline: (symbol: string, days = 180) =>
     request<HkKline>(`/api/hk/kline?symbol=${encodeURIComponent(symbol)}&days=${days}`, { quiet: true }),
   hkQuote: (symbols: string[]) =>
