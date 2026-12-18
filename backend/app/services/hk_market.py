@@ -1389,6 +1389,304 @@ def _tencent_index_amounts(full: str, count: int = _VOLUME_KLINE_COUNT) -> list[
     return out
 
 
+# ===== 日内成交额累积占比曲线 (港股) =====
+#
+# 量能对比的「节奏倍数」需要「该时点的历史典型累计成交额占比」做分母, 否则只能拿
+# 线性时间进度折算 —— 港股与美股一样早盘集中 (实测恒指 09:35 已占全天 8.8%、
+# 10:30 占 37.5%), 线性折算会在早盘系统性高估。
+#
+# 数据源: 东财 push2his 分时 trends2 (secid: 100.HSI / 124.HSTECH / 100.HSCEI),
+# ndays=5 返回 4 个完整交易日 + 当日进行中分时, 每分钟成交额直接可用。
+# 注意: push2(列表) 常被 WAF 断连, 但 push2his(分时历史) 实测可用且金额与腾讯
+# 指数日K完全对得上 (恒指 12-16/12-17 逐日一致), 因此独立于 clist 的熔断器。
+# 样本: 每次拉取到的完整日 (含 16:00 尾盘; 半日市只有上午, 不纳入) 会落盘到
+# data/hk_cache/intraday_curve_history.json, 逐日积累, 最多保留 20 日取中位数。
+_EM_TRENDS2 = "https://push2his.eastmoney.com/api/qt/stock/trends2/get"
+_CURVE_SECIDS: dict[str, str] = {
+    "HSI": "100.HSI",
+    "HSTECH": "124.HSTECH",
+    "HSCEI": "100.HSCEI",
+}
+_CURVE_HISTORY_REL = "hk_cache/intraday_curve_history.json"
+_CURVE_MAX_DAYS = 20
+_CURVE_MIN_DAYS = 2
+_CURVE_TTL = 1800.0
+_CURVE_RETRY = 300.0  # 拉取失败且无可用曲线时 5 分钟后再试
+_CURVE_MIN_SEQ = 1.5   # 开盘头一分多钟曲线未站稳, 不折算
+_CURVE_MIN_SHARE = 0.03
+_curve_lock = threading.Lock()
+_curve_state: dict[str, Any] = {
+    "curves": {},      # code -> [0..330] 典型累计占比
+    "days": {},        # code -> 样本天数
+    "from": "",
+    "to": "",
+    "errors": {},
+    "ts": 0.0,
+}
+
+
+def _curve_seq(label: str) -> int | None:
+    """东财港股分时时间标签 → 交易分钟序号: 09:30→0, 12:00→150, 13:01→151, 16:00→330。"""
+    try:
+        hh, mm = label.split(":")[:2]
+        minutes = int(hh) * 60 + int(mm)
+    except (ValueError, AttributeError):
+        return None
+    if minutes == 12 * 60:
+        return _HK_MORNING_MINUTES
+    if 9 * 60 + 30 <= minutes < 12 * 60:
+        return minutes - (9 * 60 + 30)
+    if 13 * 60 < minutes <= 16 * 60:
+        return _HK_MORNING_MINUTES + (minutes - 13 * 60)
+    return None
+
+
+def _parse_curve_days(trends: list) -> dict[str, list[float]]:
+    """trends2 行数组 → {日期: 331 点累计成交额占比}。
+
+    行格式: "YYYY-MM-DD HH:MM,开,收,高,低,量,成交额,均价"。只保留走到 16:00
+    的完整交易日 (半日市/数据残缺不纳入); 累计占比按当日总成交额归一。
+    """
+    by_day: dict[str, dict[int, float]] = {}
+    for row in trends:
+        if not isinstance(row, str):
+            continue
+        parts = row.split(",")
+        if len(parts) < 7:
+            continue
+        stamp = parts[0].strip()
+        if " " not in stamp:
+            continue
+        date, label = stamp.split(" ", 1)
+        seq = _curve_seq(label.strip())
+        if seq is None:
+            continue
+        try:
+            amount = float(parts[6])
+        except ValueError:
+            continue
+        if amount <= 0:
+            continue
+        bucket = by_day.setdefault(date.strip(), {})
+        bucket[seq] = bucket.get(seq, 0.0) + amount
+    out: dict[str, list[float]] = {}
+    for date, bucket in by_day.items():
+        if max(bucket) < HK_SESSION_MINUTES:
+            continue
+        total = sum(bucket.values())
+        if total <= 0:
+            continue
+        curve: list[float] = []
+        running = 0.0
+        for seq in range(HK_SESSION_MINUTES + 1):
+            running += bucket.get(seq, 0.0)
+            curve.append(round(running / total, 5))
+        curve[HK_SESSION_MINUTES] = 1.0
+        out[date] = curve
+    return out
+
+
+def _curve_history_path():
+    try:
+        from app.config import settings
+
+        return settings.data_dir / _CURVE_HISTORY_REL
+    except Exception:  # noqa: BLE001 - 测试/无配置环境降级为纯内存
+        return None
+
+
+def _load_curve_history() -> dict[str, dict[str, list[float]]]:
+    path = _curve_history_path()
+    if path is None:
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    days = payload.get("days") if isinstance(payload, dict) else None
+    if not isinstance(days, dict):
+        return {}
+    out: dict[str, dict[str, list[float]]] = {}
+    for code, per_day in days.items():
+        if not isinstance(per_day, dict):
+            continue
+        clean = {
+            str(d): v
+            for d, v in per_day.items()
+            if isinstance(v, list) and len(v) == HK_SESSION_MINUTES + 1
+        }
+        if clean:
+            out[str(code)] = clean
+    return out
+
+
+def _save_curve_history(history: dict[str, dict[str, list[float]]]) -> None:
+    path = _curve_history_path()
+    if path is None:
+        return
+    try:
+        if not path.parent.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"ts": time.time(), "days": history}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        tmp.replace(path)
+    except OSError as exc:
+        logger.warning("hk_market: 分时曲线历史写入失败: %s", exc)
+
+
+def _fetch_curve_days(code: str) -> dict[str, list[float]]:
+    last: BaseException | None = None
+    for attempt in range(2):
+        try:
+            payload = _http_json(
+                _EM_TRENDS2,
+                {
+                    "secid": _CURVE_SECIDS[code],
+                    "fields1": "f1,f2,f3,f4,f5,f6,f7,f8",
+                    "fields2": "f51,f52,f53,f54,f55,f56,f57,f58",
+                    "iscr": 0,
+                    "ndays": 5,
+                },
+                timeout=10.0,
+            )
+            break
+        except Exception as exc:  # noqa: BLE001 - 失败重试一次
+            last = exc
+            if attempt == 0:
+                time.sleep(0.2)
+    else:
+        raise last if last else HkMarketError(f"{code}: trends2 不可用")
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        raise HkMarketError(f"{code}: trends2 data is null")
+    trends = data.get("trends")
+    if not isinstance(trends, list):
+        raise HkMarketError(f"{code}: trends2 无 trends 数组")
+    return _parse_curve_days(trends)
+
+
+def _refresh_curves() -> dict[str, Any]:
+    """拉取/合并/汇总日内曲线; 30 分钟 TTL, 失败保留上次或历史文件。"""
+    state = _curve_state
+    ttl = _CURVE_TTL if state["curves"] else _CURVE_RETRY
+    if state["ts"] and time.time() - state["ts"] < ttl:
+        return state
+    with _curve_lock:
+        ttl = _CURVE_TTL if state["curves"] else _CURVE_RETRY
+        if state["ts"] and time.time() - state["ts"] < ttl:
+            return state
+        history = _load_curve_history()
+        changed = False
+        errors: dict[str, str] = {}
+        for code in _CURVE_SECIDS:
+            try:
+                fetched = _fetch_curve_days(code)
+            except Exception as exc:  # noqa: BLE001 - 单个指数失败用历史样本
+                errors[code] = str(exc)
+                continue
+            bucket = history.setdefault(code, {})
+            for date, curve in fetched.items():
+                if date not in bucket:
+                    bucket[date] = curve
+                    changed = True
+            keep = sorted(bucket)[-_CURVE_MAX_DAYS:]
+            if len(bucket) > len(keep):
+                history[code] = {d: bucket[d] for d in keep}
+                changed = True
+        if changed:
+            _save_curve_history(history)
+
+        curves: dict[str, list[float]] = {}
+        days: dict[str, int] = {}
+        dates: list[str] = []
+        for code, bucket in history.items():
+            keys = sorted(bucket)[-_CURVE_MAX_DAYS:]
+            days[code] = len(keys)
+            if len(keys) < _CURVE_MIN_DAYS:
+                continue
+            arrays = [bucket[d] for d in keys]
+            curves[code] = [
+                round(float(median(a[i] for a in arrays)), 5)
+                for i in range(HK_SESSION_MINUTES + 1)
+            ]
+            dates.extend(keys)
+        state.update(
+            curves=curves,
+            days=days,
+            **{"from": min(dates) if dates else "", "to": max(dates) if dates else ""},
+            errors=errors,
+            ts=time.time(),
+        )
+        return state
+
+
+def _curve_meta(state: dict[str, Any] | None = None) -> dict:
+    state = state or _refresh_curves()
+    return {
+        "n_days": max(state["days"].values() or [0]),
+        "window_days": _CURVE_MAX_DAYS,
+        "min_days": _CURVE_MIN_DAYS,
+        "window_start": state["from"],
+        "window_end": state["to"],
+        "points": HK_SESSION_MINUTES + 1,
+        "days_by_index": dict(state["days"]),
+        "available": bool(state["curves"]),
+        "source": "eastmoney_trends2",
+        "errors": dict(state["errors"]),
+    }
+
+
+def _curve_seq_now(now: datetime | None = None) -> float:
+    """当前时刻的港股交易分钟序号 (连续值 0~330, 午间休市停在 150)。"""
+    if now is None:
+        now = datetime.now(HK_TZ)
+    minutes = now.hour * 60 + now.minute + now.second / 60.0
+    if minutes < 9 * 60 + 30:
+        return 0.0
+    if minutes <= 12 * 60:
+        return min(float(_HK_MORNING_MINUTES), minutes - (9 * 60 + 30))
+    if minutes < 13 * 60:
+        return float(_HK_MORNING_MINUTES)
+    if minutes <= 16 * 60:
+        return min(
+            float(HK_SESSION_MINUTES),
+            _HK_MORNING_MINUTES + (minutes - 13 * 60),
+        )
+    return float(HK_SESSION_MINUTES)
+
+
+def _curve_share(seq: float, code: str | None = None) -> float | None:
+    state = _refresh_curves()
+    curves = state["curves"]
+    curve = curves.get(code or "") or curves.get("HSI")
+    if not curve:
+        return None
+    if seq <= 0:
+        return 0.0
+    if seq >= HK_SESSION_MINUTES:
+        return 1.0
+    lo = min(int(seq), len(curve) - 1)
+    hi = min(lo + 1, len(curve) - 1)
+    frac = seq - int(seq)
+    if frac <= 0 or hi == lo:
+        return curve[lo]
+    return curve[lo] + (curve[hi] - curve[lo]) * frac
+
+
+def _curve_pace(ratio: float, seq: float, code: str | None = None) -> dict[str, Any]:
+    share = _curve_share(seq, code)
+    if share is None:
+        return {"pace": None, "share": None, "reliable": False, "reason": "no_curve"}
+    if seq < _CURVE_MIN_SEQ:
+        return {"pace": None, "share": share, "reliable": False, "reason": "too_early"}
+    if share < _CURVE_MIN_SHARE:
+        return {"pace": None, "share": share, "reliable": False, "reason": "low_share"}
+    return {"pace": round(ratio / share, 3), "share": share, "reliable": True, "reason": "ok"}
+
+
 def volume_stats() -> dict:
     cached = _cache_get("volume_stats", _scan_ttl(_VOLUME_TTL, 300.0))
     if cached is not None:
@@ -1397,6 +1695,9 @@ def volume_stats() -> dict:
     pct = _session_progress(state)
     errors: dict[str, str] = {}
     items: list[dict] = []
+    curve_state = _refresh_curves()
+    curve_ok = bool(curve_state["curves"])
+    eff_seq = _curve_seq_now()
     for code, full in _TX_INDEX_CODES.items():
         name = next((t["name"] for t in _INDEX_TILES if t["code"] == code), code)
         try:
@@ -1414,9 +1715,13 @@ def volume_stats() -> dict:
             continue
         is_today = bar_date == state["hk_date"]
         ratio = amount / baseline
-        if is_today and pct < 99.5:
+        if is_today and curve_ok:
+            p = _curve_pace(ratio, eff_seq, code)
+            pace_val, share_val = p["pace"], p["share"]
+        elif is_today and pct < 99.5:
             pace_val, share_val = None, None
         else:
+            # 已收盘: 全天额 ÷ 中位额 就是节奏本身
             pace_val, share_val = round(ratio, 3), 1.0
         items.append({
             "code": code,
@@ -1432,6 +1737,9 @@ def volume_stats() -> dict:
         })
     ratios = sorted(i["pace_ratio"] if i["pace_ratio"] is not None else i["ratio"] for i in items)
     mid_ratio = ratios[len(ratios) // 2] if ratios else None
+    used_curve = curve_ok and any(
+        i["pace_ratio"] is not None and i["is_today"] for i in items
+    )
     out = {
         "as_of": datetime.now(HK_TZ).isoformat(timespec="seconds"),
         "state": state["state"],
@@ -1442,17 +1750,8 @@ def volume_stats() -> dict:
         "basis": "指数成交额合计 (HKD)",
         "items": items,
         "avg_ratio": None if mid_ratio is None else round(mid_ratio, 3),
-        "pace_basis": None,
-        "curve": {
-            "n_days": 0,
-            "window_days": 0,
-            "min_days": 2,
-            "window_start": "",
-            "window_end": "",
-            "points": HK_SESSION_MINUTES + 1,
-            "days_by_index": {},
-            "available": False,
-        },
+        "pace_basis": "curve" if used_curve else None,
+        "curve": _curve_meta(curve_state),
         "errors": errors,
     }
     _cache_put("volume_stats", out)
@@ -1948,10 +2247,15 @@ def fear_greed_stats(
     up_pct = (breadth_data or {}).get("up_pct")
     avg_pct = (breadth_data or {}).get("avg_pct")
     vol_ratio = (volume or {}).get("avg_ratio")
-    # 港股量能只有「累计成交额 ÷ 63 日中位」(无日内累积占比曲线), 盘中直接入分会
-    # 一直贴 0; 按已过时段线性折算成节奏倍数并截到 3×, 避免早盘首分钟爆表。
+    # 量能维度: 后端已用日内成交额占比曲线给出 pace 时 (pace_basis='curve') 直接使用;
+    # 曲线不可用时才按已过时段线性折算并截到 3×, 避免盘中贴 0。
     vol_pct = (volume or {}).get("session_pct")
-    if vol_ratio is not None and vol_pct and 0 < vol_pct < 99.5:
+    if (
+        vol_ratio is not None
+        and (volume or {}).get("pace_basis") != "curve"
+        and vol_pct
+        and 0 < vol_pct < 99.5
+    ):
         vol_ratio = min(3.0, vol_ratio / (vol_pct / 100.0))
     vhsi = (volatility or {}).get("vix") or {}
     vhsi_pct_1y = vhsi.get("pct_1y")

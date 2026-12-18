@@ -156,13 +156,16 @@ function computeSentiment(
     ? (o.breadth.down / o.breadth.total) * 100
     : null
 
-  // 量能: 港股后端只给「累计成交额 ÷ 63 日中位额」(不给日内节奏曲线),
-  // 盘中直接拿累计比值会永远是 0.2~0.4, 这里按已过时段线性折算成节奏倍数。
+  // 量能: 后端有日内成交额占比曲线时 avg_ratio 已是节奏倍数 (pace_basis='curve'),
+  // 直接用; 曲线不可用时才退回「累计 ÷ 中位额」按已过时段线性折算。
+  const curveVol = o.volume_stats?.pace_basis === 'curve'
   const rawVolRatio = o.volume_stats?.avg_ratio ?? null
   const sessionPct = o.volume_stats?.session_pct ?? null
-  const volRatio = rawVolRatio != null && sessionPct != null && sessionPct > 0 && sessionPct < 99.5
-    ? Math.min(3, Math.max(0.3, rawVolRatio / (sessionPct / 100)))
-    : rawVolRatio
+  const volRatio = curveVol || !(sessionPct != null && sessionPct > 0 && sessionPct < 99.5)
+    ? rawVolRatio
+    : rawVolRatio != null
+      ? Math.min(3, Math.max(0.3, rawVolRatio / (sessionPct / 100)))
+      : null
 
   const hsi = o.indices.find(t => t.code === 'HSI')?.change_pct
   const hstech = o.indices.find(t => t.code === 'HSTECH')?.change_pct
@@ -300,11 +303,11 @@ function BreadthCard({ breadth }: { breadth: HkOverview['breadth'] | undefined }
 
 /** 成交额对比 —— 对应 A 股看板的「量能水位」。
  *
- * 港股拿不到免费的全市场成交额汇总, 用三大指数 (恒指/恒生科技/国企) 的成交额合计。
+ * 港股拿不到免费的全市场成交额汇总, 用三大指数 (恒指/恒生科技/国企) 各自成交额。
  * 分子分母同源腾讯港股日K (指数行第 8 位 = 万港元, 注意第 5 位是成交额不是股数)。
  * ratio 是「今日累计成交额 ÷ 近 63 个交易日中位成交额」(窗口与 A 股/美股统一),
- * 盘中必然小于 1; 港股没有日内累积占比曲线, 所以盘中不给 pace_ratio, 只展示累计比
- * 与「已过时段」, 避免用线性时间折算把早盘拉出假放量。
+ * 盘中必然小于 1。有日内成交额占比曲线时 (东财分时 trends2 逐日积累, 取中位),
+ * 节奏倍数 = ratio ÷ 该时点典型累计占比; 曲线不可用时退回展示累计比与已过时段。
  */
 function VolumeCard({ stats, compact = false }: {
   stats: HkOverview['volume_stats']
@@ -319,6 +322,9 @@ function VolumeCard({ stats, compact = false }: {
     )
   }
   const pace = stats.avg_ratio
+  const curveOk = stats.pace_basis === 'curve'
+  const curveDays = stats.curve?.days_by_index ?? {}
+  const curveN = Math.max(0, ...Object.values(curveDays))
   // 节奏倍数映射到条宽: 0.5× 以下空, 1.5× 以上满, 1× 居中
   const barW = (r: number | null) => Math.max(0, Math.min(100, ((r ?? 0) - 0.3) / 1.2 * 100))
   return (
@@ -331,7 +337,7 @@ function VolumeCard({ stats, compact = false }: {
         <span className="flex items-baseline gap-2 text-[10px] text-muted">
           {pace != null && (
             <span>
-              累计{' '}
+              {curveOk ? '节奏' : '累计'}{' '}
               <span className="font-mono font-semibold text-primary">{pace.toFixed(2)}×</span>
             </span>
           )}
@@ -355,15 +361,20 @@ function VolumeCard({ stats, compact = false }: {
               </div>
               <div className="mt-1 flex justify-between font-mono text-[10px] text-muted">
                 <span>{fmtHkd(it.volume)}</span>
-                <span>中位 {fmtHkd(it.baseline)}</span>
+                <span>
+                  {curveOk && it.is_today && it.typical_share != null
+                    ? `典型 ${it.typical_share.toFixed(0)}%`
+                    : `中位 ${fmtHkd(it.baseline)}`}
+                </span>
               </div>
             </div>
           )
         })}
       </div>
       <p className="mt-auto pt-1 text-[9.5px] leading-tight text-muted">
-        各指数成交额（成分股成交额合计，港元，分子分母同源腾讯日K，指数间成分重叠不相加）；
-        数字为「当日累计 ÷ 近 {stats.baseline_days} 日中位额」，盘中不折算节奏（港股无日内累积占比曲线）
+        {curveOk
+          ? `各指数成交额（成分股成交额合计，港元，分子分母同源腾讯日K，指数间成分重叠不相加）；节奏=累计÷近 ${stats.baseline_days} 日中位额÷该时点典型累计占比（${curveN} 日曲线，09:30-12:00 / 13:00-16:00）`
+          : `各指数成交额（成分股成交额合计，港元，分子分母同源腾讯日K，指数间成分重叠不相加）；数字为「当日累计 ÷ 近 ${stats.baseline_days} 日中位额」；日内成交额占比曲线积累中 ${curveN}/${stats.curve?.min_days ?? 2} 日`}
       </p>
     </section>
   )

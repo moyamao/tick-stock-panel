@@ -22,12 +22,16 @@ from app.services.hk_market import HK_TZ
 def _clear_cache(monkeypatch):
     monkeypatch.setattr(hk, "_rows_disk_path", lambda: None)
     monkeypatch.setattr(hk, "_fg_history_path", lambda: None)
+    monkeypatch.setattr(hk, "_curve_history_path", lambda: None)
+    monkeypatch.setattr(hk, "_fetch_curve_days", lambda code: {})
+    hk._curve_state.update(curves={}, days={}, errors={}, ts=0.0, **{"from": "", "to": ""})
     hk._cache.clear()
     hk._em_state.update(streak=0, until=0.0, cool=hk._EM_COOLDOWN)
     hk._position_state.update(pending=False, ts=0.0, value=None, error=None, progress=(0, 0))
     hk._const_state.update(pending=False, ts=0.0, value=None, error=None, progress=(0, 0))
     yield
     hk._cache.clear()
+    hk._curve_state.update(curves={}, days={}, errors={}, ts=0.0, **{"from": "", "to": ""})
     hk._em_state.update(streak=0, until=0.0, cool=hk._EM_COOLDOWN)
     hk._position_state.update(pending=False, ts=0.0, value=None, error=None, progress=(0, 0))
     hk._const_state.update(pending=False, ts=0.0, value=None, error=None, progress=(0, 0))
@@ -623,3 +627,138 @@ def test_sample_trend_reads_position_state(monkeypatch):
     trend = {"n": 300, "up60_pct": 55.0, "source": "sample", "universe": 300}
     hk._position_state["value"] = {"trend": trend}
     assert hk._sample_trend() == trend
+
+
+# ===== 日内成交额累积占比曲线 =====
+def test_curve_seq_maps_hk_session_with_lunch_gap():
+    assert hk._curve_seq("09:30") == 0
+    assert hk._curve_seq("09:31") == 1
+    assert hk._curve_seq("11:59") == 149
+    assert hk._curve_seq("12:00") == 150
+    assert hk._curve_seq("13:01") == 151
+    assert hk._curve_seq("16:00") == hk.HK_SESSION_MINUTES
+    assert hk._curve_seq("13:00") is None
+    assert hk._curve_seq("08:00") is None
+    assert hk._curve_seq("bad") is None
+
+
+def _curve_trends(date: str, *, full: bool = True) -> list[str]:
+    """按东财实际标签构造分时行: 09:30-11:59 + 12:00 + 13:01-16:00 共 331 根。"""
+    labels: list[str] = []
+    for idx in range(hk._HK_MORNING_MINUTES):
+        m = 9 * 60 + 30 + idx
+        labels.append(f"{m // 60:02d}:{m % 60:02d}")
+    labels.append("12:00")
+    for idx in range(hk._HK_AFTERNOON_MINUTES):
+        m = 13 * 60 + 1 + idx
+        labels.append(f"{m // 60:02d}:{m % 60:02d}")
+    rows: list[str] = []
+    for seq, label in enumerate(labels):
+        if not full and seq >= 150:
+            break
+        rows.append(f"{date} {label},0,100,100,100,1000,{(seq + 1) * 1e6},0")
+    return rows
+
+
+def test_parse_curve_days_builds_monotonic_cumulative_share():
+    trends = _curve_trends("2026-12-17") + _curve_trends("2026-12-16")
+    days = hk._parse_curve_days(trends)
+    assert set(days) == {"2026-12-17", "2026-12-16"}
+    curve = days["2026-12-17"]
+    assert len(curve) == hk.HK_SESSION_MINUTES + 1
+    assert curve[0] > 0
+    assert curve[-1] == 1.0
+    assert all(curve[i] <= curve[i + 1] for i in range(len(curve) - 1))
+    # 12:00 与 13:01 之间只是时间跳变, 占比不应出现缺口/倒退
+    assert curve[150] > curve[149] > 0 and curve[151] >= curve[150]
+
+
+def test_parse_curve_days_drops_half_day_and_garbage():
+    trends = _curve_trends("2026-12-24", full=False) + ["bad", "2026-12-23 xx:xx,0,0,0,0,0,0,0"]
+    assert hk._parse_curve_days(trends) == {}
+
+
+def test_curve_seq_now_handles_lunch_and_bounds():
+    def at(hh, mm):
+        return hk._curve_seq_now(datetime(2026, 12, 18, hh, mm, tzinfo=hk.HK_TZ))
+
+    assert at(9, 0) == 0.0
+    assert at(9, 35) == pytest.approx(5.0)
+    assert at(12, 0) == pytest.approx(150.0)
+    assert at(12, 30) == pytest.approx(150.0)
+    assert at(13, 0) == pytest.approx(150.0)
+    assert at(13, 30) == pytest.approx(180.0)
+    assert at(16, 30) == pytest.approx(330.0)
+
+
+def test_volume_stats_uses_curve_pace(monkeypatch):
+    curve = [i / 330 for i in range(331)]
+    curve[0] = 0.01
+    hk._curve_state.update(
+        curves={"HSI": curve, "HSTECH": curve, "HSCEI": curve},
+        days={"HSI": 4, "HSTECH": 4, "HSCEI": 4},
+        errors={}, ts=hk.time.time(), **{"from": "2026-12-14", "to": "2026-12-17"},
+    )
+    amounts = {"HSI": 0.30, "HSTECH": 0.60, "HSCEI": 0.50}
+    monkeypatch.setattr(hk, "_tencent_index_amounts", lambda full, count=73: [
+        ("2026-08-01", 1e11),
+    ] * 22 + [
+        ("2026-12-16", 1e11), ("2026-12-17", 1e11),
+        ("2026-12-18", 1e11 * amounts[full.removeprefix("hk")]),
+    ])
+    monkeypatch.setattr(
+        hk, "market_state",
+        lambda: {"state": "open", "label": "盘中", "hk_date": "2026-12-18",
+                 "hk_time": "2026-12-18 10:30:00", "et_date": "2026-12-18"},
+    )
+    monkeypatch.setattr(hk, "_session_progress", lambda state: 18.2)
+    monkeypatch.setattr(hk, "_curve_seq_now", lambda now=None: 60.0)
+    out = hk.volume_stats()
+    # 10:30 对应的典型累计占比 = 60/330 ≈ 18.18%, 节奏 = ratio / share
+    expected_share = curve[60]
+    for item, ratio in zip(out["items"], (0.30, 0.60, 0.50), strict=True):
+        assert item["ratio"] == pytest.approx(ratio, abs=1e-3)
+        assert item["pace_ratio"] == pytest.approx(ratio / expected_share, abs=1e-3)
+        assert item["typical_share"] == pytest.approx(expected_share * 100, abs=0.1)
+    assert out["pace_basis"] == "curve"
+    assert out["avg_ratio"] == pytest.approx(0.50 / expected_share, abs=1e-3)
+    assert out["curve"]["available"] is True
+    assert out["curve"]["n_days"] == 4
+    assert out["curve"]["source"] == "eastmoney_trends2"
+
+
+def test_registers_more_days_into_history_and_takes_median(monkeypatch):
+    saved = {}
+
+    def fake_load():
+        return {}
+
+    def fake_save(history):
+        saved.update(history)
+
+    fetched = {
+        "HSI": {"2026-12-16": [0.5] * 330 + [1.0], "2026-12-17": [0.2] * 330 + [1.0]},
+        "HSTECH": {"2026-12-17": [0.3] * 330 + [1.0]},
+    }
+    monkeypatch.setattr(hk, "_load_curve_history", fake_load)
+    monkeypatch.setattr(hk, "_save_curve_history", fake_save)
+    monkeypatch.setattr(hk, "_fetch_curve_days", lambda code: fetched.get(code, {}))
+    state = hk._refresh_curves()
+    assert saved["HSI"]["2026-12-16"][0] == 0.5
+    assert state["curves"]["HSI"][0] == pytest.approx(0.35)  # 两日中位 = 均值
+    assert "HSTECH" not in state["curves"]  # 仅 1 日, 未达 2 日门槛
+    assert state["days"]["HSTECH"] == 1
+
+
+def test_fear_greed_volume_dim_does_not_double_scale_when_curve_used(monkeypatch):
+    monkeypatch.setattr(
+        hk, "market_state",
+        lambda: {"state": "open", "label": "盘中", "hk_date": "2026-12-18",
+                 "hk_time": "2026-12-18 10:30:00", "et_date": "2026-12-18"},
+    )
+    out = hk.fear_greed_stats(
+        volume={"avg_ratio": 1.0, "session_pct": 18.2, "pace_basis": "curve"},
+    )
+    by_key = {i["key"]: i["score"] for i in out["indicators"]}
+    # 已是节奏倍数 1.0×, 不应再按 18.2% 线性放大成 5.5×
+    assert by_key["volume"] == pytest.approx(50.0)
