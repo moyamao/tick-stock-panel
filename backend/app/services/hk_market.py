@@ -299,8 +299,10 @@ def _em_secid(symbol: str) -> str:
     return f"128.{code}"
 
 
-def _http_text(url: str, *, timeout: float = 12.0, encoding: str = "utf-8") -> str:
-    req = urllib.request.Request(url, headers=_TX_HEADERS)
+def _http_text(
+    url: str, *, timeout: float = 12.0, encoding: str = "utf-8", headers: dict[str, str] | None = None
+) -> str:
+    req = urllib.request.Request(url, headers=headers or _TX_HEADERS)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read()
     if not raw:
@@ -350,20 +352,99 @@ def _parse_tencent_quote(fields: list[str]) -> dict:
     }
 
 
+# 新浪港股实时报价 (rt_hk): 实测 2026-12-18 腾讯 qt.gtimg.cn 的港股/指数报价滞后
+# 约 15 分钟 (13:58 的价 14:13 才刷新), 新浪 rt_hk 与东财分时都是实时, 所以实时报价
+# 统一走新浪 (80 只/次 8 并发, 全市场 2900 只 ~0.8s); 腾讯只作兜底, 以及补换手率/
+# 市值这类新浪列表没有的字段 (这些字段对 15 分钟延迟不敏感)。
+_SINA_RT = "https://hq.sinajs.cn/list="
+_SINA_RT_BATCH = 80
+_SINA_RT_WORKERS = 8
+# 新浪列表已是实时的字段: 腾讯批量报价补全时不得用滞后值覆盖
+_RT_ROW_KEYS = frozenset({"f2", "f3", "f4", "f5", "f6", "f14", "f15", "f16", "f17", "f18"})
+
+
+def _parse_sina_rt_line(line: str) -> dict | None:
+    """新浪 rt_hk 行 → 与 _parse_tencent_quote 同构的 dict。
+
+    字段: 0 英文名 / 1 中文名 / 2 今开 / 3 昨收 / 4 最高 / 5 最低 / 6 最新 /
+    7 涨跌额 / 8 涨跌幅(%) / 11 成交额(HKD) / 12 成交量(股) / 17 日期 / 18 时间。
+    """
+    if '="' not in line:
+        return None
+    key, body = line.split('="', 1)
+    code = key.rsplit("rt_hk", 1)[-1].strip()
+    if not code:
+        return None
+    fields = body.rstrip('";\n').split(",")
+    if len(fields) < 19:
+        return None
+    price = _to_float(fields[6])
+    prev = _to_float(fields[3])
+    change_pct = _to_float(fields[8])
+    if change_pct is None and price and prev:
+        change_pct = (price / prev - 1) * 100.0
+    day = fields[17].strip()
+    clock = fields[18].strip()
+    return {
+        "symbol": _norm_symbol(code),
+        "name": fields[1].strip(),
+        "price": price,
+        "prev_close": prev,
+        "open": _to_float(fields[2]),
+        "high": _to_float(fields[4]),
+        "low": _to_float(fields[5]),
+        "volume": _to_float(fields[12]),
+        "amount": _to_float(fields[11]),
+        "change": _to_float(fields[7]),
+        "change_pct": change_pct,
+        "quote_time": f"{day} {clock}".strip(),
+    }
+
+
+def _sina_rt_quotes(codes: list[str]) -> dict[str, dict]:
+    """批量取新浪港股实时报价, 返回 {code: row}; 单批失败静默跳过 (调用方自行兜底)。"""
+    wanted = list(dict.fromkeys(c for c in (_norm_symbol(s) for s in codes) if c))
+    if not wanted:
+        return {}
+    chunks = [wanted[i:i + _SINA_RT_BATCH] for i in range(0, len(wanted), _SINA_RT_BATCH)]
+    out: dict[str, dict] = {}
+
+    def fetch(chunk: list[str]) -> dict[str, dict]:
+        url = f"{_SINA_RT}{','.join('rt_hk' + c for c in chunk)}"
+        try:
+            text = _http_text(url, timeout=12.0, encoding="gbk", headers=_SINA_HEADERS)
+        except Exception:  # noqa: BLE001 - 单批失败不拖垮整轮
+            return {}
+        got: dict[str, dict] = {}
+        for line in text.splitlines():
+            row = _parse_sina_rt_line(line)
+            if row and row.get("symbol") and row.get("price") is not None:
+                got[row["symbol"]] = row
+        return got
+
+    with ThreadPoolExecutor(max_workers=min(_SINA_RT_WORKERS, len(chunks))) as pool:
+        for part in pool.map(fetch, chunks):
+            out.update(part)
+    return out
+
+
 def tencent_quote(symbol: str) -> dict | None:
+    """单只实时报价: 新浪 rt_hk 为主 (实时), 腾讯 qt 兜底 (港股实测滞后 ~15 分钟)。"""
     code = _norm_symbol(symbol)
     if not code:
         raise HkMarketError("empty symbol")
     cached = _cache_get(f"txq:{code}", _QUOTE_TTL)
     if cached is not None:
         return cached
-    text = _http_text(f"{_TX_QUOTE}{_tx_code(code)}", timeout=8.0, encoding="gbk")
-    if '="' not in text:
-        return None
-    fields = text.split('="', 1)[1].rstrip('";\n').split("~")
-    if len(fields) < 35:
-        return None
-    row = _parse_tencent_quote(fields)
+    row = _sina_rt_quotes([code]).get(code)
+    if row is None:
+        text = _http_text(f"{_TX_QUOTE}{_tx_code(code)}", timeout=8.0, encoding="gbk")
+        if '="' not in text:
+            return None
+        fields = text.split('="', 1)[1].rstrip('";\n').split("~")
+        if len(fields) < 35:
+            return None
+        row = _parse_tencent_quote(fields)
     _cache_put(f"txq:{code}", row)
     return row
 
@@ -395,9 +476,12 @@ def quotes(symbols: list[str]) -> list[dict]:
     cached = _cache_get(key, _QUOTE_TTL)
     if cached is not None:
         return cached
-    rows = _tx_batch_quotes(codes)
+    rt = _sina_rt_quotes(codes)
+    rows = [rt[c] for c in codes if c in rt]
     if not rows:
-        raise HkMarketError("腾讯港股报价为空")
+        rows = _tx_batch_quotes(codes)
+    if not rows:
+        raise HkMarketError("港股报价为空")
     _cache_put(key, rows)
     return rows
 
@@ -474,20 +558,27 @@ def _session_progress(state: dict) -> float:
 
 # ===== 指数 =====
 def _indices_from_tencent() -> list[dict]:
-    wanted = {tile["code"]: tile["tx"] for tile in _INDEX_TILES}
-    text = _http_text(f"{_TX_QUOTE}{','.join(wanted.values())}", timeout=8.0, encoding="gbk")
+    # 指数报价也走新浪 rt_hk (实时); 腾讯 qt 的指数报价实测同样滞后 ~15 分钟, 只补缺
+    rt = _sina_rt_quotes([tile["tx"][2:] for tile in _INDEX_TILES])
     rows: dict[str, dict] = {}
-    for line in text.splitlines():
-        if '="' not in line:
-            continue
-        key = line.split("=", 1)[0].strip().removeprefix("v_")
-        fields = line.split('="', 1)[1].rstrip('";').split("~")
-        if len(fields) < 35:
-            continue
-        rows[key] = _parse_tencent_quote(fields)
+    for tile in _INDEX_TILES:
+        row = rt.get(tile["code"])
+        if row:
+            rows[tile["tx"]] = row
+    missing = {tile["code"]: tile["tx"] for tile in _INDEX_TILES if tile["tx"] not in rows}
+    if missing:
+        text = _http_text(f"{_TX_QUOTE}{','.join(missing.values())}", timeout=8.0, encoding="gbk")
+        for line in text.splitlines():
+            if '="' not in line:
+                continue
+            key = line.split("=", 1)[0].strip().removeprefix("v_")
+            fields = line.split('="', 1)[1].rstrip('";').split("~")
+            if len(fields) < 35:
+                continue
+            rows[key] = _parse_tencent_quote(fields)
     out: list[dict] = []
     for tile in _INDEX_TILES:
-        row = rows.get(wanted[tile["code"]])
+        row = rows.get(tile["tx"])
         if not row:
             continue
         item = dict(row)
@@ -495,10 +586,10 @@ def _indices_from_tencent() -> list[dict]:
         item["name"] = tile["name"]
         item["proxy"] = False
         item["market"] = "INDEX"
-        item["source"] = "tencent"
+        item["source"] = "sina" if tile["code"] in rt else "tencent"
         out.append(item)
     if not out:
-        raise HkMarketError("腾讯港股指数报价为空")
+        raise HkMarketError("港股指数报价为空")
     return out
 
 
@@ -705,6 +796,27 @@ def _tx_quote_batches(codes: list[str]) -> dict[str, dict]:
     return out
 
 
+def realtime_quote_map(codes: list[str]) -> dict[str, dict]:
+    """全市场实时报价 (新浪 rt_hk 主源, 腾讯批量兜底), 返回东财 f 字段形状。
+
+    给速涨监控这类每 8 秒扫全市场的场景用: 腾讯批量报价滞后 ~15 分钟, 不能拿来做
+    1 分钟急拉判定; 新浪 80 只/批 8 并发, 2900 只 ~0.8s, 够一个采样周期。
+    """
+    wanted = list(dict.fromkeys(c for c in (_norm_symbol(s) for s in codes) if c))
+    rt = _sina_rt_quotes(wanted)
+    out: dict[str, dict] = {}
+    for code, row in rt.items():
+        out[code] = {
+            "f2": row["price"], "f3": row["change_pct"], "f4": row["change"],
+            "f5": row["volume"], "f6": row["amount"], "f12": code, "f14": row["name"],
+            "f15": row["high"], "f16": row["low"], "f17": row["open"], "f18": row["prev_close"],
+        }
+    if len(out) < max(1, len(wanted) // 2):
+        for code, extra in _tx_quote_batches(wanted).items():
+            out.setdefault(code, extra)
+    return out
+
+
 def _sina_all_rows() -> list[dict]:
     """备用全市场源 (新浪港股列表 + 腾讯批量报价补字段): 东财 push2 被 WAF 断连时兜底。
 
@@ -742,8 +854,12 @@ def _sina_all_rows() -> list[dict]:
         if not extra:
             continue
         for key, value in extra.items():
-            if value is not None:
-                row[key] = value
+            if value is None:
+                continue
+            # 新浪列表的价/量/额本身是实时的, 不能被腾讯 (滞后 ~15 分钟) 覆盖
+            if key in _RT_ROW_KEYS and row.get(key) is not None:
+                continue
+            row[key] = value
     return rows
 
 

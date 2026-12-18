@@ -344,14 +344,15 @@ class HkFastRiseMonitor:
 
 # ── 行情采集与后台线程 ────────────────────────────────────
 def _fetch_quotes() -> list[dict]:
-    """全市场港股报价: 标的列表复用 hk_market 快照 (三级兜底), 价格用腾讯批量报价。"""
+    """全市场港股报价: 标的列表复用 hk_market 快照 (三级兜底), 价格用新浪 rt_hk 实时报价
+    (腾讯 qt.gtimg.cn 的港股报价实测滞后 ~15 分钟, 只能作兜底)。"""
     rows = hk_market._all_market_rows()
     codes = list(dict.fromkeys(
         str(r.get("f12") or "").strip() for r in rows if r.get("f12")
     ))
     if not codes:
         return []
-    quotes = hk_market._tx_quote_batches(codes)
+    quotes = hk_market.realtime_quote_map(codes)
     out: list[dict] = []
     for code, q in quotes.items():
         price, pct = q.get("f2"), q.get("f3")

@@ -185,7 +185,7 @@ def test_fetch_quotes_maps_tencent_fields(monkeypatch):
             "00005": {"f2": None, "f3": 1.0, "f6": 1.0, "f14": "汇丰控股"},
         }
 
-    monkeypatch.setattr(fr.hk_market, "_tx_quote_batches", fake_batch)
+    monkeypatch.setattr(fr.hk_market, "realtime_quote_map", fake_batch)
     rows = fr._fetch_quotes()
     assert seen_codes == ["00700", "00005"]  # 去重保序
     assert len(rows) == 1

@@ -844,3 +844,149 @@ def test_fear_greed_volume_dim_does_not_double_scale_when_curve_used(monkeypatch
     by_key = {i["key"]: i["score"] for i in out["indicators"]}
     # 已是节奏倍数 1.0×, 不应再按 18.2% 线性放大成 5.5×
     assert by_key["volume"] == pytest.approx(50.0)
+
+
+# ===== 实时报价 (新浪 rt_hk 主源, 腾讯 qt 只兜底: 港股实测滞后 ~15 分钟) =====
+_SINA_RT_LINE = (
+    'var hq_str_rt_hk02687="ABLE DIGITAL,卓越睿新,30.560,29.660,47.220,28.920,43.280,'
+    '13.620,45.920,43.200,43.280,555619494.000,14405000,18.130,0.000,374.600,28.300,'
+    '2026/12/18,14:13:30,30|3,N|Y|Y,0.000|0.000|0.000,0|||0.000|0.000|0.000, |0,Y";'
+)
+
+
+def test_parse_sina_rt_line_maps_fields():
+    row = hk._parse_sina_rt_line(_SINA_RT_LINE)
+    assert row["symbol"] == "02687"
+    assert row["name"] == "卓越睿新"
+    assert row["price"] == 43.28
+    assert row["prev_close"] == 29.66
+    assert row["open"] == 30.56
+    assert row["high"] == 47.22
+    assert row["low"] == 28.92
+    assert row["volume"] == 14405000.0
+    assert row["amount"] == 555619494.0
+    assert row["change"] == 13.62
+    assert row["change_pct"] == pytest.approx(45.92)
+    assert row["quote_time"] == "2026/12/18 14:13:30"
+
+
+def test_parse_sina_rt_line_handles_index_and_empty():
+    line = (
+        'var hq_str_rt_hkHSI="HSI,恒生指数,22043.610,21872.670,22194.420,21961.400,21993.189,'
+        '120.520,0.550,0.000,0.000,117003835.753,7008473329,0.000,0.000,28056.100,21714.370,'
+        '2026/12/18,14:13:31,,,,,,";'
+    )
+    row = hk._parse_sina_rt_line(line)
+    assert row["symbol"] == "HSI"
+    assert row["price"] == pytest.approx(21993.189)
+    assert hk._parse_sina_rt_line('var hq_str_rt_hk99999="";') is None
+
+
+def test_sina_rt_quotes_batches_normalizes_and_skips_failed(monkeypatch):
+    calls: list[str] = []
+
+    def fake_http(url, *, timeout=12.0, encoding="utf-8", headers=None):
+        calls.append(url)
+        assert headers is not None and "Referer" in headers
+        return _SINA_RT_LINE + '\nvar hq_str_rt_hk99999="";\n'
+
+    monkeypatch.setattr(hk, "_http_text", fake_http)
+    monkeypatch.setattr(hk, "_SINA_RT_BATCH", 2)
+    got = hk._sina_rt_quotes(["2687", "00700", "02687"])
+    assert list(got) == ["02687"]
+    assert got["02687"]["price"] == 43.28
+    # 700/00700/02687 归一化去重后 2 个, 一批就够
+    assert len(calls) == 1 and "rt_hk00700" in calls[0] and "rt_hk02687" in calls[0]
+
+
+def test_quotes_prefers_sina_realtime_then_tencent_fallback(monkeypatch):
+    monkeypatch.setattr(hk, "_sina_rt_quotes", lambda codes: {
+        "00700": {"symbol": "00700", "name": "腾讯控股", "price": 340.6, "prev_close": 342.0,
+                  "open": 343.4, "high": 347.6, "low": 339.6, "volume": 8847712.0,
+                  "amount": 3034311537.9, "change": -1.4, "change_pct": -0.409,
+                  "quote_time": "2026/12/18 14:13:28"},
+    })
+    monkeypatch.setattr(hk, "_tx_batch_quotes", lambda codes: (_ for _ in ()).throw(AssertionError("不应回退腾讯")))
+    rows = hk.quotes(["00700"])
+    assert rows[0]["price"] == 340.6 and rows[0]["quote_time"] == "2026/12/18 14:13:28"
+
+    hk._cache.clear()
+    monkeypatch.setattr(hk, "_sina_rt_quotes", lambda codes: {})
+    monkeypatch.setattr(hk, "_tx_batch_quotes", lambda codes: [{"symbol": "00700", "price": 339.8}])
+    rows = hk.quotes(["00700"])
+    assert rows[0]["price"] == 339.8
+
+
+def test_realtime_quote_map_shapes_rows_and_falls_back_when_sina_thin(monkeypatch):
+    monkeypatch.setattr(hk, "_sina_rt_quotes", lambda codes: {
+        "02687": {"symbol": "02687", "name": "卓越睿新", "price": 43.28, "prev_close": 29.66,
+                  "open": 30.56, "high": 47.22, "low": 28.92, "volume": 14405000.0,
+                  "amount": 555619494.0, "change": 13.62, "change_pct": 45.92,
+                  "quote_time": "2026/12/18 14:13:30"},
+    })
+    monkeypatch.setattr(hk, "_tx_quote_batches", lambda codes: (_ for _ in ()).throw(AssertionError("覆盖过半不应回退")))
+    got = hk.realtime_quote_map(["02687", "00700"])
+    assert got["02687"]["f2"] == 43.28
+    assert got["02687"]["f3"] == pytest.approx(45.92)
+    assert got["02687"]["f6"] == 555619494.0
+    assert got["02687"]["f14"] == "卓越睿新"
+
+    monkeypatch.setattr(hk, "_sina_rt_quotes", lambda codes: {})
+    monkeypatch.setattr(hk, "_tx_quote_batches", lambda codes: {"00700": {"f2": 339.8, "f3": -0.6, "f6": 2.8e9, "f14": "腾讯控股"}})
+    got = hk.realtime_quote_map(["00700"])
+    assert got["00700"]["f2"] == 339.8
+
+
+def test_sina_all_rows_does_not_override_realtime_fields_with_delayed_tencent(monkeypatch):
+    page = [{"symbol": "00700", "name": "腾讯控股", "lasttrade": "340.6", "changepercent": "-0.41",
+             "pricechange": "-1.4", "prevclose": "342", "open": "343.4", "high": "347.6",
+             "low": "339.6", "volume": "8847712", "amount": "3034311537", "market_value": "3.2e12"}]
+    monkeypatch.setattr(hk, "_sina_page", lambda pn: page if pn == 1 else [])
+    monkeypatch.setattr(hk, "_tx_quote_batches", lambda codes: {
+        "00700": {"f2": 339.8, "f3": -0.64, "f6": 2.85e9, "f8": 1.56, "f20": 3.1e12, "f21": 3.0e12},
+    })
+    monkeypatch.setattr(hk, "_ROWS_DISK_MIN", 1)
+    rows = hk._sina_all_rows()
+    row = rows[0]
+    assert row["f2"] == 340.6          # 新浪实时价不被腾讯滞后价覆盖
+    assert row["f3"] == pytest.approx(-0.41)
+    assert row["f6"] == pytest.approx(3034311537.0)
+    assert row["f8"] == 1.56           # 新浪没有的字段仍由腾讯补
+    assert row["f21"] == 3.0e12
+
+
+def test_indices_prefer_sina_realtime(monkeypatch):
+    sina = {
+        "HSI": {"symbol": "HSI", "name": "恒生指数", "price": 21993.19, "prev_close": 21872.67,
+                "open": 22043.61, "high": 22194.42, "low": 21961.4, "volume": 0.0,
+                "amount": 0.0, "change": 120.52, "change_pct": 0.55, "quote_time": "2026/12/18 14:13:31"},
+        "HSTECH": {"symbol": "HSTECH", "name": "恒生科技指数", "price": 3541.59, "prev_close": 3553.97,
+                   "open": 3586.64, "high": 3618.8, "low": 3533.3, "volume": 0.0,
+                   "amount": 0.0, "change": -12.38, "change_pct": -0.35, "quote_time": "2026/12/18 14:13:30"},
+        "HSCEI": {"symbol": "HSCEI", "name": "国企指数", "price": 7583.68, "prev_close": 7552.71,
+                  "open": 7600.0, "high": 7620.0, "low": 7560.0, "volume": 0.0,
+                  "amount": 0.0, "change": 30.97, "change_pct": 0.41, "quote_time": "2026/12/18 14:13:30"},
+        "HSCCI": {"symbol": "HSCCI", "name": "红筹指数", "price": 3775.57, "prev_close": 3764.0,
+                  "open": 3770.0, "high": 3780.0, "low": 3760.0, "volume": 0.0,
+                  "amount": 0.0, "change": 11.57, "change_pct": 0.31, "quote_time": "2026/12/18 14:13:30"},
+    }
+    monkeypatch.setattr(hk, "_sina_rt_quotes", lambda codes: {c: sina[c] for c in codes if c in sina})
+    monkeypatch.setattr(hk, "_http_text", lambda *a, **k: (_ for _ in ()).throw(AssertionError("新浪齐了不该请求腾讯")))
+    out = hk._indices_from_tencent()
+    assert [r["code"] for r in out] == ["HSI", "HSTECH", "HSCEI", "HSCCI"]
+    assert out[0]["price"] == pytest.approx(21993.19)
+    assert out[0]["source"] == "sina" and out[0]["market"] == "INDEX"
+    assert out[0]["name"] == "恒生指数"
+
+
+def test_indices_fill_missing_from_tencent(monkeypatch):
+    sina = {"HSI": {"symbol": "HSI", "name": "恒生指数", "price": 21993.19, "prev_close": 21872.67,
+                    "open": 22043.61, "high": 22194.42, "low": 21961.4, "volume": 0.0,
+                    "amount": 0.0, "change": 120.52, "change_pct": 0.55, "quote_time": "2026/12/18 14:13:31"}}
+    monkeypatch.setattr(hk, "_sina_rt_quotes", lambda codes: {c: sina[c] for c in codes if c in sina})
+    tx_fields = _tx_fields()
+    monkeypatch.setattr(hk, "_http_text", lambda *a, **k: 'v_hkHSTECH="' + "~".join(tx_fields) + '";\n')
+    out = hk._indices_from_tencent()
+    assert len(out) == 2
+    assert out[0]["source"] == "sina"
+    assert out[1]["code"] == "HSTECH" and out[1]["source"] == "tencent"

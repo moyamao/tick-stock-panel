@@ -1249,6 +1249,13 @@ export default function HkMarket() {
     retry: 1,
   })
   const tickRow = tick.data?.rows[0]
+  // 标题栏价格必须与右侧分时信息栏同源同值: 分时模式下直接用 intraday 的实时价
+  // (与图内信息栏同一个对象), 日K模式才用逐笔报价 tick (后端已切到新浪 rt_hk 实时)。
+  const headQuote = mode === 'intraday' && intraday.data
+    ? { price: intraday.data.price, change_pct: intraday.data.change_pct }
+    : tickRow
+      ? { price: tickRow.price, change_pct: tickRow.change_pct }
+      : null
 
   const data = overview.data
   const rows = tab === 'fast_rise' ? [] : data?.rankings?.[tab] ?? []
@@ -1429,10 +1436,10 @@ export default function HkMarket() {
               <div className="flex items-baseline gap-2">
                 <span className="font-mono text-sm font-semibold text-primary">{symbol}</span>
                 <span className="text-xs text-secondary">{kline.data?.name || intraday.data?.name || tickRow?.name || '—'}</span>
-                {tickRow && (
+                {headQuote && (
                   <span className="flex items-baseline gap-1">
-                    <span className={`font-mono text-sm font-semibold ${pctClass(tickRow.change_pct)}`}>{fmtPrice(tickRow.price)}</span>
-                    <span className={`font-mono text-[11px] ${pctClass(tickRow.change_pct)}`}>{fmtIndexPct(tickRow.change_pct)}</span>
+                    <span className={`font-mono text-sm font-semibold ${pctClass(headQuote.change_pct)}`}>{fmtPrice(headQuote.price)}</span>
+                    <span className={`font-mono text-[11px] ${pctClass(headQuote.change_pct)}`}>{fmtIndexPct(headQuote.change_pct)}</span>
                   </span>
                 )}
                 <div className="ml-1 inline-flex rounded border border-border/70 p-0.5">
