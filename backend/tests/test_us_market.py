@@ -18,15 +18,22 @@ from app.services.us_market import US_TZ
 
 
 @pytest.fixture(autouse=True)
-def _clear_cache():
+def _clear_cache(monkeypatch):
+    monkeypatch.setattr(um, "_universe_disk_path", lambda: None)
     um._cache.clear()
     um._secid_cache.clear()
     # 熔断状态是全局的: 不清会让后面的用例静默走短路分支, 变成假绿
     um._em_state.update(streak=0, until=0.0, cool=um._EM_COOLDOWN)
+    um._universe_state.update(
+        ts=0.0, value=None, source=None, fail_until=0.0, last_error=None, disk_loaded=False,
+    )
     yield
     um._cache.clear()
     um._secid_cache.clear()
     um._em_state.update(streak=0, until=0.0, cool=um._EM_COOLDOWN)
+    um._universe_state.update(
+        ts=0.0, value=None, source=None, fail_until=0.0, last_error=None, disk_loaded=False,
+    )
 
 
 def _row(
@@ -1055,9 +1062,8 @@ def test_universe_drops_etf_and_spac_warrants(monkeypatch):
         {"symbol": "ABCDW", "sector": "Finance"},      # 长代码 W 结尾
     ]
     monkeypatch.setattr(um, "_http_json_headers", lambda *a, **k: {"data": {"rows": rows}})
-    um._universe_state.update(ts=0.0, value=None)
     monkeypatch.setattr(um, "_UNIVERSE_MIN", 1, raising=False)
-    codes = um._us_universe()
+    codes = um._fetch_nasdaq_universe()
     assert codes == ["AAPL", "BRK.B"]
 
 
@@ -1128,3 +1134,101 @@ def test_volume_baseline_is_a_quarter_of_medians(monkeypatch):
     assert item["days"] == 63
     assert item["baseline"] == pytest.approx(100.0)   # 中位, 不被尖峰带走
     assert item["ratio"] == pytest.approx(0.4)
+
+
+# ── 全市场名单: 磁盘快照 / 失败冷却 / overview 总截止 (2026-12-18) ──────────
+def test_universe_persists_snapshot_and_reuses_it_after_restart(monkeypatch):
+    """Nasdaq 可达时把名单落盘; 进程重启且上游不可达时直接用快照, 不再空等超时。"""
+    import tempfile
+    from pathlib import Path as _Path
+
+    path = _Path(tempfile.mkdtemp()) / "us_cache" / "universe.json"
+    monkeypatch.setattr(um, "_universe_disk_path", lambda: path)
+    monkeypatch.setattr(um, "_UNIVERSE_MIN", 3, raising=False)
+    monkeypatch.setattr(um, "_fetch_nasdaqtrader_universe", lambda: ["AAPL", "MSFT", "NVDA"])
+    monkeypatch.setattr(
+        um, "_fetch_nasdaq_universe",
+        lambda: (_ for _ in ()).throw(AssertionError("Trader 成功时不该回落到 screener")),
+    )
+
+    assert um._us_universe() == ["AAPL", "MSFT", "NVDA"]
+    assert path.exists()
+
+    # 模拟进程重启: 清掉内存态, 上游直接不可达
+    um._universe_state.update(
+        ts=0.0, value=None, source=None, fail_until=0.0, last_error=None, disk_loaded=False,
+    )
+    for name in ("_fetch_nasdaqtrader_universe", "_fetch_nasdaq_universe"):
+        monkeypatch.setattr(
+            um, name, lambda: (_ for _ in ()).throw(ConnectionResetError("blocked")),
+        )
+    assert um._us_universe() == ["AAPL", "MSFT", "NVDA"]
+    assert um._universe_state["source"] in ("nasdaqtrader", "nasdaq", "disk")
+
+
+def test_universe_failure_cools_down_instead_of_waiting_every_call(monkeypatch):
+    """上游挂掉后 2 分钟内直接短路: 否则 7 个并发区块各等 15s 超时, 首屏必超 30s。"""
+    calls: list[int] = []
+
+    def boom():
+        calls.append(1)
+        raise ConnectionResetError("blocked")
+
+    monkeypatch.setattr(um, "_fetch_nasdaqtrader_universe", boom)
+    monkeypatch.setattr(um, "_fetch_nasdaq_universe", boom)
+    with pytest.raises(um.UsMarketError):
+        um._us_universe()
+    with pytest.raises(um.UsMarketError):
+        um._us_universe()
+    assert len(calls) == 2  # 两个源各试一次, 冷却期内不再重试
+    assert "blocked" in str(um._universe_state["last_error"])
+    assert um._universe_state["fail_until"] > 0
+
+
+def test_universe_stale_snapshot_served_when_refresh_fails(monkeypatch):
+    """快照过期但上游不可达: 沿用旧表 (而不是让全市场区块整块空白)。"""
+    import tempfile
+    from pathlib import Path as _Path
+
+    path = _Path(tempfile.mkdtemp()) / "universe.json"
+    path.write_text(json.dumps({"ts": 1.0, "source": "nasdaq", "codes": ["AAPL", "MSFT", "NVDA"]}),
+                    encoding="utf-8")
+    monkeypatch.setattr(um, "_universe_disk_path", lambda: path)
+    monkeypatch.setattr(um, "_UNIVERSE_MIN", 3, raising=False)
+    for name in ("_fetch_nasdaqtrader_universe", "_fetch_nasdaq_universe"):
+        monkeypatch.setattr(
+            um, name, lambda: (_ for _ in ()).throw(ConnectionResetError("blocked")),
+        )
+    assert um._us_universe() == ["AAPL", "MSFT", "NVDA"]
+    assert um._universe_state["fail_until"] > 0
+
+
+def test_overview_deadline_returns_stale_instead_of_hanging(monkeypatch):
+    """慢区块不能把整轮 overview 拖过前端 30s 超时: 到点回退 stale, 其余照常返回。"""
+    import time as _time
+
+    def slow():
+        _time.sleep(0.5)
+        return [{"code": "SPX", "source": "tencent"}]
+
+    monkeypatch.setattr(um, "_OVERVIEW_DEADLINE", 0.05)
+    monkeypatch.setattr(um, "indices", slow)
+    um._cache["indices"] = (um._now(), [{"code": "SPX", "source": "tencent", "price": 7000.0}])
+    monkeypatch.setattr(um, "ranking", lambda kind: [])
+    monkeypatch.setattr(um, "sentiment_sample", lambda: {})
+    monkeypatch.setattr(um, "volume_stats", lambda: {})
+    monkeypatch.setattr(um, "activity_stats", lambda: {})
+    monkeypatch.setattr(um, "dispatch_stats", lambda: {})
+    monkeypatch.setattr(um, "volatility_stats", lambda: {})
+    monkeypatch.setattr(um, "fear_greed_stats", lambda: {})
+    monkeypatch.setattr(um, "index_ma_stats", lambda: [])
+    monkeypatch.setattr(um, "constituent_breadth", lambda: {})
+    monkeypatch.setattr(um, "position_stats", lambda: {})
+    monkeypatch.setattr(um, "market_state", lambda: {"state": "closed"})
+    monkeypatch.setattr(um, "breadth", lambda: {})
+
+    out = um.overview()
+    # 指数区块超时, 回退到上次成功值, 并在 errors 中明确标注
+    assert out["indices"][0]["price"] == 7000.0
+    assert "超时" in out["errors"]["indices"]
+    assert "indices" in out["stale"]

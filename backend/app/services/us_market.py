@@ -23,6 +23,7 @@ import http.client
 import io
 import json
 import logging
+import re
 import socket
 import threading
 import xml.etree.ElementTree as ET
@@ -31,7 +32,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime
 from statistics import median
 from typing import Any
@@ -1049,7 +1050,14 @@ _TX_MARKET_CODE = {"OQ": 105, "N": 106, "AM": 107}
 
 _UNIVERSE_TTL = 43200.0   # 名单 12h 一次: 成分变动以天计, 且这份表 2.3MB / 8s
 _UNIVERSE_MIN = 1000      # 低于这个数说明接口返回了残缺页, 宁可沿用旧表也不要缩水
-_universe_state: dict[str, Any] = {"ts": 0.0, "value": None}
+_UNIVERSE_TIMEOUT = 10.0  # 单次抓取上限: 2.3MB 正常 ~8s; 超时太久会把首屏拖过前端 30s 上限
+_UNIVERSE_FAIL_COOLDOWN = 120.0  # 失败后 2 分钟内不再重试, 避免 7 个区块轮流等满超时
+_UNIVERSE_DISK_REL = "us_cache/universe.json"
+_universe_state: dict[str, Any] = {
+    "ts": 0.0, "value": None, "source": None,
+    "fail_until": 0.0, "last_error": None, "disk_loaded": False,
+}
+_universe_lock = threading.Lock()
 _NASDAQ_SCREENER = (
     "https://api.nasdaq.com/api/screener/stocks"
     "?tableonly=true&limit=10000&offset=0&download=true"
@@ -1070,6 +1078,118 @@ def _http_json_headers(url: str, headers: dict[str, str], *, timeout: float = 20
     return json.loads(raw.decode("utf-8", "replace"))
 
 
+def _universe_disk_path():
+    """名单快照路径 (data/us_cache/universe.json)。取不到配置时返回 None (只走内存)。"""
+    try:
+        from app.config import settings
+
+        return settings.data_dir / _UNIVERSE_DISK_REL
+    except Exception:  # noqa: BLE001 - 测试/无配置环境降级为纯内存
+        return None
+
+
+def _load_universe_disk() -> tuple[list[str], float, str] | None:
+    path = _universe_disk_path()
+    if path is None:
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        codes = [str(c).strip().upper() for c in payload.get("codes") or [] if str(c).strip()]
+        if len(codes) < _UNIVERSE_MIN:
+            return None
+        return codes, float(payload.get("ts") or 0.0), str(payload.get("source") or "disk")
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _save_universe_disk(codes: list[str], source: str) -> None:
+    """把名单落盘: 重启后即使 Nasdaq 暂时不可达也能直接用上一份完整名单。"""
+    path = _universe_disk_path()
+    if path is None:
+        return
+    try:
+        if not path.parent.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps({"ts": time.time(), "source": source, "codes": codes}),
+            encoding="utf-8",
+        )
+        tmp.replace(path)
+    except OSError as exc:
+        logger.warning("us_market: 名单快照写入失败: %s", exc)
+
+
+_NASDAQTRADER_FILES = (
+    "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt",
+    "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt",
+)
+_TRADER_TIMEOUT = 6.0
+
+
+def _fetch_nasdaqtrader_universe() -> list[str]:
+    """备用名单源: NasdaqTrader 官方证券目录 (nasdaqlisted / otherlisted)。
+
+    2026-12-18 实测: api.nasdaq.com/screener 对本机间歇性断联时, nasdaqtrader.com
+    的同口径文件 2.5s 可达, 且自带 ETF/Test Issue 标志, 过滤后 6,221 只 (screener
+    过滤后 5,987 只, 同一量级)。作为主源失败后的第一备用; 仍失败才用磁盘快照。
+    """
+    def fetch(url: str) -> str:
+        req = urllib.request.Request(url, headers=_NASDAQ_HEADERS)
+        with urllib.request.urlopen(req, timeout=_TRADER_TIMEOUT) as resp:
+            return resp.read().decode("utf-8", "replace")
+
+    with ThreadPoolExecutor(max_workers=len(_NASDAQTRADER_FILES)) as pool:
+        texts = list(pool.map(fetch, _NASDAQTRADER_FILES))
+    codes: set[str] = set()
+    for text in texts:
+        lines = text.splitlines()
+        if not lines:
+            continue
+        header = lines[0].split("|")
+        col = {name.strip(): i for i, name in enumerate(header)}
+        if "ETF" not in col or "Test Issue" not in col:
+            continue
+        for line in lines[1:]:
+            if not line.strip() or line.startswith("File Creation Time"):
+                continue
+            parts = line.split("|")
+            if len(parts) < len(header):
+                continue
+            if parts[col["Test Issue"]].strip() != "N" or parts[col["ETF"]].strip() != "N":
+                continue
+            sym = parts[0].strip().upper()
+            if not re.fullmatch(r"[A-Z]{1,5}(\.[A-Z])?", sym):
+                continue
+            if len(sym) > 4 and sym.endswith(("W", "U", "R")):
+                continue
+            codes.add(sym)
+    out = sorted(codes)
+    if len(out) < _UNIVERSE_MIN:
+        raise UsMarketError(f"NasdaqTrader 名单过短: {len(out)}")
+    return out
+
+
+def _fetch_nasdaq_universe() -> list[str]:
+    payload = _http_json_headers(_NASDAQ_SCREENER, _NASDAQ_HEADERS, timeout=_UNIVERSE_TIMEOUT)
+    rows = ((payload.get("data") or {}).get("rows")) or []
+    codes: list[str] = []
+    for r in rows:
+        sym = str(r.get("symbol") or "").strip().upper()
+        if not sym or not (r.get("sector") or "").strip():
+            continue
+        # SPAC 的权证/权利: 名单里以 `.WS` 这种带点形式出现 (AAC.WS 等 40 余只),
+        # 腾讯报价也不认, 留着只会白占批次。真正的分股 BRK.B / BF.B 不受影响。
+        if sym.rsplit(".", 1)[-1] in ("WS", "WT", "RT"):
+            continue
+        if len(sym) > 4 and sym.endswith(("W", "U", "R")):
+            continue
+        codes.append(sym)
+    if len(codes) < _UNIVERSE_MIN:
+        raise UsMarketError(f"Nasdaq 名单过短: {len(codes)}")
+    return codes
+
+
 def _us_universe() -> list[str]:
     """全市场股票代码表 (NASDAQ / NYSE / AMEX)。
 
@@ -1079,37 +1199,72 @@ def _us_universe() -> list[str]:
     长代码去掉 W/U/R 结尾。过滤后 6,039 只, 与东财原口径 5,541 只同一量级,
     实测涨跌比 3.40:1 vs 东财 3.60:1。
 
+    2026-12-18 起加固(上游断联时首页不再被拖死):
+    - 成功名单落盘到 data/us_cache/universe.json, 进程重启/冷启动可直接复用;
+    - 抓取超时 40s→15s; 失败后 2 分钟内短路(用 fail_until), 不再让 7 个并发区块
+      各自等满超时;
+    - 单飞锁: 并发请求只放一个去探上游, 其余等结果, 避免重复打 Nasdaq。
     缓存命中也回写来源, 否则降级后仍报官方 —— 与成分名单那次踩的是同一个坑。
     """
-    age = time.time() - float(_universe_state["ts"] or 0)
-    if _universe_state["value"] and age <= _UNIVERSE_TTL:
-        return _universe_state["value"]
-    try:
-        payload = _http_json_headers(_NASDAQ_SCREENER, _NASDAQ_HEADERS, timeout=40.0)
-        rows = ((payload.get("data") or {}).get("rows")) or []
+    now = time.time()
+    state = _universe_state
+    if state["value"] and now - float(state["ts"] or 0) <= _UNIVERSE_TTL:
+        return state["value"]
+    with _universe_lock:
+        now = time.time()
+        if state["value"] and now - float(state["ts"] or 0) <= _UNIVERSE_TTL:
+            return state["value"]
+        # 内存空时先读磁盘快照 (重启后首次请求)
+        if not state["value"] and not state["disk_loaded"]:
+            state["disk_loaded"] = True
+            disk = _load_universe_disk()
+            if disk:
+                codes, ts, source = disk
+                state.update(value=codes, ts=ts, source=source)
+                logger.info("us_market: 名单 %s 只 (磁盘快照 %s)", len(codes), source)
+                if now - ts <= _UNIVERSE_TTL:
+                    return codes
+        if now < float(state["fail_until"] or 0):
+            if state["value"]:
+                return state["value"]
+            raise UsMarketError(
+                f"全市场名单不可用: {state['last_error'] or '上游失败'}"
+                f" ({max(0.0, state['fail_until'] - now):.0f}s 后重试)"
+            )
         codes: list[str] = []
-        for r in rows:
-            sym = str(r.get("symbol") or "").strip().upper()
-            if not sym or not (r.get("sector") or "").strip():
-                continue
-            # SPAC 的权证/权利: 名单里以 `.WS` 这种带点形式出现 (AAC.WS 等 40 余只),
-            # 腾讯报价也不认, 留着只会白占批次。真正的分股 BRK.B / BF.B 不受影响。
-            if sym.rsplit(".", 1)[-1] in ("WS", "WT", "RT"):
-                continue
-            if len(sym) > 4 and sym.endswith(("W", "U", "R")):
-                continue
-            codes.append(sym)
-        if len(codes) < _UNIVERSE_MIN:
-            raise UsMarketError(f"Nasdaq 名单过短: {len(codes)}")
-        _universe_state.update(ts=time.time(), value=codes)
-        logger.info("us_market: 名单 %s 只 (Nasdaq screener)", len(codes))
+        source = ""
+        failures: list[str] = []
+        for source_name, fetch in (
+            ("nasdaqtrader", _fetch_nasdaqtrader_universe),
+            ("nasdaq", _fetch_nasdaq_universe),
+        ):
+            try:
+                codes = fetch()
+                source = source_name
+                break
+            except Exception as exc:  # noqa: BLE001 - 逐个源降级
+                failures.append(f"{source_name}: {exc}")
+        if not codes:
+            detail = "; ".join(failures) or "unknown"
+            state["last_error"] = detail
+            state["fail_until"] = time.time() + _UNIVERSE_FAIL_COOLDOWN
+            if state["value"]:
+                logger.warning(
+                    "us_market: 名单刷新失败, 沿用旧表 %s 只 (%.0fs 内不重试): %s",
+                    len(state["value"]), _UNIVERSE_FAIL_COOLDOWN, detail,
+                )
+                return state["value"]
+            logger.warning(
+                "us_market: 全市场名单不可用 (%.0fs 内不重试): %s",
+                _UNIVERSE_FAIL_COOLDOWN, detail,
+            )
+            raise UsMarketError(f"全市场名单不可用: {detail}")
+        state.update(
+            ts=time.time(), value=codes, source=source, fail_until=0.0, last_error=None,
+        )
+        logger.info("us_market: 名单 %s 只 (%s)", len(codes), source)
+        _save_universe_disk(codes, source)
         return codes
-    except Exception as exc:  # noqa: BLE001 - 名单拿不到时用上次的, 没有就抛
-        if _universe_state["value"]:
-            logger.warning("us_market: 名单刷新失败, 沿用旧表 %s 只: %s",
-                           len(_universe_state["value"]), exc)
-            return _universe_state["value"]
-        raise UsMarketError(f"全市场名单不可用: {exc}") from exc
 
 
 def _tx_batch(codes: list[str]) -> list[list[str]]:
@@ -1818,6 +1973,8 @@ def volatility_stats() -> dict:
     }
     # 只缓存报价, 不缓存整体结果: 历史日线是后台加载的, 若把 ma20=null 的快照缓存
     # 5 分钟, 历史就绪后页面也会一直显示「—」。
+    # 另存一份供上游失败时兜底 (overview 的 stale 机制只 peek, 不参与 TTL 命中)。
+    _cache_put("volatility_stale", out)
     return out
 
 
@@ -2772,7 +2929,15 @@ _STALE_KEY: dict[str, str] = {
     "volume_stats": "volume_stats",
     "activity": "activity",
     "dispatch": "dispatch",
+    "sentiment": "sentiment",
+    "volatility": "volatility_stale",
+    "fear_greed": "fear_greed",
+    "index_ma": "index_ma",
 }
+
+# 整轮组装的总截止时间。单个上游慢/挂时, 未完成的区块以 stale 或空值收尾,
+# 必须早于前端 30s 请求超时 —— 否则整页弹「请求超时」, 连已就绪的区块也看不到。
+_OVERVIEW_DEADLINE = 20.0
 
 
 def overview() -> dict:
@@ -2782,6 +2947,9 @@ def overview() -> dict:
     前端整页弹「行情接口不可用」, 连腾讯能给的指数、CNN 恐慌贪婪、CBOE 波动率一起黑了。
     现在改为: 单区块失败 → 回退该区块上次成功值 (stale) → 仍无值则留空;
     只有**所有区块都拿不到任何数据**时才 503, 那时确实是全线不可用。
+
+    2026-12-18 起再加一层总截止 (20s): 上游连接被对端 hang 住时, 单个区块可能拖过
+    前端 30s 超时, 导致整页白屏; 到时未完成的区块记 errors['超时'] 并回退 stale。
     """
     started = _now()
     errors: dict[str, str] = {}
@@ -2801,24 +2969,45 @@ def overview() -> dict:
                     return last
             return None
 
-    with ThreadPoolExecutor(max_workers=13) as pool:
+    executor = ThreadPoolExecutor(max_workers=13, thread_name_prefix="us-overview")
+    futures: dict[str, Any] = {}
+    try:
         futures = {
-            "indices": pool.submit(guarded, "indices", indices),
-            "gainers": pool.submit(guarded, "gainers", lambda: ranking("gainers")),
-            "losers": pool.submit(guarded, "losers", lambda: ranking("losers")),
-            "turnover": pool.submit(guarded, "turnover", lambda: ranking("turnover")),
-            "volume": pool.submit(guarded, "volume", lambda: ranking("volume")),
-            "sentiment": pool.submit(guarded, "sentiment", sentiment_sample),
-            "volume_stats": pool.submit(guarded, "volume_stats", volume_stats),
-            "activity": pool.submit(guarded, "activity", activity_stats),
-            "dispatch": pool.submit(guarded, "dispatch", dispatch_stats),
-            "volatility": pool.submit(guarded, "volatility", volatility_stats),
-            "fear_greed": pool.submit(guarded, "fear_greed", fear_greed_stats),
-            "index_ma": pool.submit(guarded, "index_ma", index_ma_stats),
-            "constituent": pool.submit(guarded, "constituent", constituent_breadth),
-            "position": pool.submit(guarded, "position", position_stats),
+            "indices": executor.submit(guarded, "indices", indices),
+            "gainers": executor.submit(guarded, "gainers", lambda: ranking("gainers")),
+            "losers": executor.submit(guarded, "losers", lambda: ranking("losers")),
+            "turnover": executor.submit(guarded, "turnover", lambda: ranking("turnover")),
+            "volume": executor.submit(guarded, "volume", lambda: ranking("volume")),
+            "sentiment": executor.submit(guarded, "sentiment", sentiment_sample),
+            "volume_stats": executor.submit(guarded, "volume_stats", volume_stats),
+            "activity": executor.submit(guarded, "activity", activity_stats),
+            "dispatch": executor.submit(guarded, "dispatch", dispatch_stats),
+            "volatility": executor.submit(guarded, "volatility", volatility_stats),
+            "fear_greed": executor.submit(guarded, "fear_greed", fear_greed_stats),
+            "index_ma": executor.submit(guarded, "index_ma", index_ma_stats),
+            "constituent": executor.submit(guarded, "constituent", constituent_breadth),
+            "position": executor.submit(guarded, "position", position_stats),
         }
-        result = {name: fut.result() for name, fut in futures.items()}
+        _, pending = wait(futures.values(), timeout=_OVERVIEW_DEADLINE)
+        result: dict[str, Any] = {}
+        for name, fut in futures.items():
+            if fut in pending:
+                errors.setdefault(name, f"超时（>{_OVERVIEW_DEADLINE:.0f}s）")
+                logger.warning("us overview %s timeout (>%.0fs)", name, _OVERVIEW_DEADLINE)
+                key = _STALE_KEY.get(name)
+                last = _cache_peek(key) if key else None
+                if last is not None:
+                    stale.append(name)
+                    result[name] = last
+                else:
+                    result[name] = None
+            else:
+                result[name] = fut.result()
+    finally:
+        # 不等待卡住的上游线程: 它们继续在后台跑, 完成后自然写回各自缓存。
+        for fut in futures.values():
+            fut.cancel()
+        executor.shutdown(wait=False, cancel_futures=True)
 
     state = market_state()
     body = {
@@ -2838,7 +3027,7 @@ def overview() -> dict:
         "position": result.get("position"),
         "rankings": {k: (result.get(k) or []) for k in ("gainers", "losers", "turnover", "volume")},
         "errors": errors,
-        "stale": sorted(stale),
+        "stale": sorted(set(stale)),
         "degraded": bool(errors),
         "took_ms": int((_now() - started) * 1000),
     }
