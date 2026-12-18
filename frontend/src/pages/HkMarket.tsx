@@ -362,8 +362,8 @@ function VolumeCard({ stats, compact = false }: {
         })}
       </div>
       <p className="mt-auto pt-1 text-[9.5px] leading-tight text-muted">
-        三大指数成交额合计（港元，分子分母同源腾讯日K）；数字为「累计 ÷ 近 {stats.baseline_days} 日中位额」，
-        盘中不折算节奏（港股无日内累积占比曲线）
+        各指数成交额（成分股成交额合计，港元，分子分母同源腾讯日K，指数间成分重叠不相加）；
+        数字为「当日累计 ÷ 近 {stats.baseline_days} 日中位额」，盘中不折算节奏（港股无日内累积占比曲线）
       </p>
     </section>
   )
