@@ -10,7 +10,7 @@ import logging
 
 from fastapi import APIRouter, HTTPException, Query
 
-from app.services import us_market
+from app.services import us_fast_rise, us_market
 
 logger = logging.getLogger(__name__)
 
@@ -81,3 +81,9 @@ def us_tick(symbols: str = Query(..., min_length=1, max_length=512)) -> dict:
         raise HTTPException(status_code=503, detail="实时报价不可用")
     return {"rows": rows, "as_of": us_market.market_state()}
 
+
+
+@router.get("/fast_rise")
+def us_fast_rise_view() -> dict:
+    """美股速涨监控: 最近 1 分钟急拉 >=2% 的个股 (全市场口径, 后台每 8 秒采样)。"""
+    return us_fast_rise.status()

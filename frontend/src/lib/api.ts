@@ -3599,6 +3599,10 @@ export interface HkFastRiseStatus {
   scope: string
 }
 
+/** 美股速涨 (1 分钟急拉 >=2%, 全市场口径) — 与港股同结构, 成交额单位为美元 */
+export type UsFastRiseEvent = HkFastRiseEvent
+export type UsFastRiseStatus = HkFastRiseStatus
+
 // ===== API surface =====
 function listQuoteParams(extColumns?: string, includeEvents = false, asOf?: string): string {
   const params = new URLSearchParams()
@@ -3623,6 +3627,7 @@ export const api = {
       `/api/us/tick?symbols=${encodeURIComponent(symbols.join(','))}`,
       { quiet: true },
     ),
+  usFastRise: () => request<UsFastRiseStatus>('/api/us/fast_rise', { quiet: true }),
 
   hkOverview: () => request<HkOverview>('/api/hk/overview', { quiet: true }),
   hkFastRise: () => request<HkFastRiseStatus>('/api/hk/fast_rise', { quiet: true }),

@@ -68,6 +68,7 @@ export const QK = {
   usKline:        (symbol: string, days: number) => ['us-kline', symbol, days] as const,
   usIntraday:     (symbol: string) => ['us-intraday', symbol] as const,
   usTick:         (symbol: string) => ['us-tick', symbol] as const,
+  usFastRise:     ['us-fast-rise'] as const,
   hkOverview:     ['hk-overview'] as const,
   hkFastRise:     ['hk-fast-rise'] as const,
   hkKline:        (symbol: string, days: number) => ['hk-kline', symbol, days] as const,

@@ -1,0 +1,190 @@
+"""美股速涨监控的纯逻辑测试 (不触网)。"""
+
+from __future__ import annotations
+
+import json
+import math
+import tempfile
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from app.services import us_fast_rise as fr
+from app.services.us_fast_rise import US_TZ, UsFastRiseMonitor
+
+
+def _at(h: int, m: int, s: int = 0) -> datetime:
+    """周五 2026-12-18 的美东时间。"""
+    return datetime(2026, 12, 18, h, m, s, tzinfo=US_TZ)
+
+
+def _row(symbol: str, price: float, *, pct: float = 1.0, amount: float = 5e7,
+         name: str | None = None) -> dict:
+    return {
+        "symbol": symbol, "name": name or f"票{symbol}", "price": price,
+        "change_pct": pct, "amount": amount,
+    }
+
+
+@pytest.fixture(autouse=True)
+def _fixed_clock(monkeypatch):
+    """status() 内部取 datetime.now(): 固定到当日 10:05 (美东交易时段) 便于断言。"""
+    class _FixedDT(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return _at(10, 5, 0)
+
+    monkeypatch.setattr(fr, "datetime", _FixedDT)
+
+
+@pytest.fixture()
+def state_path():
+    with tempfile.TemporaryDirectory() as td:
+        yield Path(td) / "fast_rise_state.json"
+
+
+def test_no_signal_before_window_history_ready(state_path):
+    mon = UsFastRiseMonitor(state_path=state_path)
+    assert mon.status()["warming"] is True
+    rows = [_row("AAPL", 100.0), _row("NVDA", 100.0)]
+    assert mon.evaluate(rows, now=_at(10, 0, 0)) == []
+    # 20 秒后直接拉 3%: 历史只有 20 秒 (<42 秒), 不能当作 1 分钟拉升
+    jumped = [_row("AAPL", 103.0), _row("NVDA", 100.0)]
+    assert mon.evaluate(jumped, now=_at(10, 0, 20)) == []
+    assert mon.status()["warming"] is True
+    # 50 秒后历史已达到 42 秒门槛, 窗口涨幅按最早价 100.0 起算 → 出信号
+    ev = mon.evaluate(jumped, now=_at(10, 0, 50))
+    assert [e["symbol"] for e in ev] == ["AAPL"]
+    assert ev[0]["window_ret"] == pytest.approx(0.03)
+    assert mon.status()["warming"] is False
+
+
+def test_emits_top2_sorted_and_applies_filters(state_path):
+    mon = UsFastRiseMonitor(state_path=state_path)
+    base = [
+        _row("AAA", 10.0, pct=1.0, amount=5e7),
+        _row("BBB", 10.0, pct=-1.0, amount=6e8),
+        _row("CCC", 10.0, pct=2.0, amount=2e6),    # 成交额 < 500万, 剔除
+        _row("DDD", 10.0, pct=-8.0, amount=5e7),   # 当日跌幅 <= -6%, 剔除
+        _row("EEE", 0.5, pct=5.0, amount=5e7),     # 股价 < $1, 剔除
+    ]
+    assert mon.evaluate(base, now=_at(10, 0, 0)) == []
+    assert mon.evaluate(base, now=_at(10, 0, 10)) == []
+    moved = [
+        _row("AAA", 10.5, pct=1.0, amount=5e7),      # +5%
+        _row("BBB", 10.25, pct=-1.0, amount=6e8),    # +2.5%
+        _row("CCC", 10.4, pct=2.0, amount=2e6),
+        _row("DDD", 10.5, pct=-8.0, amount=5e7),
+        _row("EEE", 0.6, pct=5.0, amount=5e7),
+    ]
+    ev = mon.evaluate(moved, now=_at(10, 0, 50))
+    assert [e["symbol"] for e in ev] == ["AAA", "BBB"]  # 按窗口涨幅降序, Top2
+    assert ev[0]["window_ret"] == pytest.approx(0.05, abs=1e-4)
+    assert ev[1]["window_ret"] == pytest.approx(0.025, abs=1e-4)
+    assert ev[1]["tags"] == ["大票"]                    # 成交额 >= 5 亿美元
+    assert ev[0]["day_kind"] == "强势延续"
+    assert ev[1]["day_kind"] == "超跌反弹"
+
+
+def test_no_repush_within_60s_and_acceleration_repush(state_path):
+    mon = UsFastRiseMonitor(state_path=state_path)
+    # 10:00:00-10:00:50 横盘 10.0 (建立窗口)
+    for s in range(0, 60, 10):
+        assert mon.evaluate([_row("AAA", 10.0)], now=_at(10, 0, 0) + timedelta(seconds=s)) == []
+    # 10:01:00 拉到 10.30 (+3%) → 首次触发
+    ev1 = mon.evaluate([_row("AAA", 10.3)], now=_at(10, 1, 0))
+    assert len(ev1) == 1 and ev1[0]["window_ret"] == pytest.approx(0.03)
+    # 10:01:10-10:01:50 同一价位: 窗口涨幅仍 3% 但 1 分钟内不重推
+    for s in range(10, 60, 10):
+        assert mon.evaluate([_row("AAA", 10.3)], now=_at(10, 1, 0) + timedelta(seconds=s)) == []
+    # 10:02:00 窗口基准变成 10:01:00 的 10.30; 再拉到 10.75 (+4.37%, 比上次高 1.37 个点)
+    ev2 = mon.evaluate([_row("AAA", 10.75)], now=_at(10, 2, 0))
+    assert len(ev2) == 1
+    assert ev2[0]["window_ret"] == pytest.approx(10.75 / 10.3 - 1, abs=1e-4)
+    assert mon.status()["count"] == 2
+
+
+def test_slow_steady_rise_repushes_only_on_3min_interval(state_path):
+    """匀速 2%/分钟 上涨: 窗口收益一直 ~2% 没有「加速」, 只能每 3 分钟提醒一次。"""
+    mon = UsFastRiseMonitor(state_path=state_path)
+    t0 = _at(10, 0, 0)
+    events: list[dict] = []
+    for s in range(0, 241, 10):
+        price = 10.0 * math.exp(0.02 * s / 60.0)
+        events += mon.evaluate([_row("AAA", price)], now=t0 + timedelta(seconds=s))
+    assert [e["time"] for e in events] == ["10:01:00", "10:04:00"]
+    assert mon.status()["count"] == 2
+
+
+def test_session_boundaries_skip_open_5min_and_weekend(state_path):
+    """美股 09:30 开盘, 09:35 前不评估; 16:00 收盘后不评估; 周末不评估。"""
+    mon = UsFastRiseMonitor(state_path=state_path)
+    # 09:30-09:34 开盘脉冲: 不采样, 不出信号
+    assert mon.evaluate([_row("AAA", 10.0)], now=_at(9, 30, 0)) == []
+    assert mon.evaluate([_row("AAA", 10.6)], now=_at(9, 34, 50)) == []
+    assert fr._session_key(_at(9, 34, 59)) is None  # 开盘前 5 分钟不算监控窗口
+    # 16:01 收盘后: 不评估
+    assert mon.evaluate([_row("AAA", 10.0)], now=_at(16, 1, 0)) == []
+    # 周末: 不评估
+    sat = datetime(2026, 12, 19, 10, 0, 0, tzinfo=US_TZ)
+    assert fr._session_key(sat) is None
+    assert mon.evaluate([_row("AAA", 10.0)], now=sat) == []
+    # 09:35 起进入监控窗口
+    assert fr._session_key(_at(9, 35, 0)) == "2026-12-18:0"
+    assert fr._session_key(_at(16, 0, 0)) == "2026-12-18:0"
+    assert fr._session_key(_at(16, 1, 0)) is None
+
+
+def test_day_limit_blocks_further_events(state_path):
+    mon = UsFastRiseMonitor(state_path=state_path)
+    state_path.write_text(json.dumps({
+        "date": "2026-12-18", "symbols": {}, "count": fr.MAX_PUSH_PER_DAY,
+        "times": [], "events": [],
+    }), encoding="utf-8")
+    assert mon.evaluate([_row("AAA", 10.0)], now=_at(10, 0, 0)) == []
+    events = mon.evaluate([_row("AAA", 10.5)], now=_at(10, 1, 0))
+    assert events == []
+    assert mon.status()["count"] == fr.MAX_PUSH_PER_DAY
+
+
+def test_status_persists_events_across_instances(state_path):
+    mon = UsFastRiseMonitor(state_path=state_path)
+    assert mon.evaluate([_row("NVDA", 100.0, pct=0.5, amount=2e8)], now=_at(10, 0, 0)) == []
+    events = mon.evaluate(
+        [_row("NVDA", 103.0, pct=0.5, amount=2e8, name="英伟达")], now=_at(10, 1, 0)
+    )
+    assert len(events) == 1
+    # 新实例 (模拟后端重启) 读同一份落盘状态
+    again = UsFastRiseMonitor(state_path=state_path)
+    st = again.status()
+    assert st["count"] == 1
+    assert st["date"] == "2026-12-18"
+    assert st["session_active"] is True
+    assert st["scope"] == "market"
+    assert st["min_rise_pct"] == 2.0
+    assert st["min_amount"] == 5e6
+    assert st["events"][0]["symbol"] == "NVDA"
+    assert st["events"][0]["name"] == "英伟达"
+    assert st["events"][0]["window_ret"] == pytest.approx(0.03)
+    assert st["events"][0]["day_kind"] == "强势延续"
+    # 落盘的是别的日期: 当日按空白状态处理
+    state_path.write_text(json.dumps({
+        "date": "2026-12-17", "symbols": {}, "count": 9, "times": [], "events": [],
+    }), encoding="utf-8")
+    assert again.status()["count"] == 0
+
+
+def test_fetch_quotes_maps_tencent_fields(monkeypatch):
+    monkeypatch.setattr(fr.us_market, "_tx_all_rows", lambda: [
+        {"f12": "NVDA", "f14": "英伟达", "f2": 140.5, "f3": 2.1, "f6": 3.2e9},
+        {"f12": "AAPL", "f14": "苹果", "f2": None, "f3": 0.5, "f6": 1.0},
+        {"f12": "", "f14": "空", "f2": 10.0, "f3": 1.0, "f6": 1e7},
+    ])
+    rows = fr._fetch_quotes()
+    assert len(rows) == 1
+    assert rows[0]["symbol"] == "NVDA"
+    assert rows[0]["name"] == "英伟达"
+    assert rows[0]["price"] == 140.5
+    assert rows[0]["change_pct"] == 2.1
+    assert rows[0]["amount"] == 3.2e9

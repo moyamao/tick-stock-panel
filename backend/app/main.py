@@ -86,6 +86,12 @@ async def _application_lifespan(app: FastAPI):
         hk_fast_rise.start_monitor()
     except Exception as exc:  # noqa: BLE001 - 采集线程起不来不影响服务
         logger.debug("hk collector start skipped: %s", exc)
+    try:
+        from app.services import us_fast_rise
+
+        us_fast_rise.start_monitor()
+    except Exception as exc:  # noqa: BLE001 - 采集线程起不来不影响服务
+        logger.debug("us fast rise start skipped: %s", exc)
     async with run_application_lifespan(
         app,
         data_store_cls=DataStore,
