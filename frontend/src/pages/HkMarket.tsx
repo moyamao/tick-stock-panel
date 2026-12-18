@@ -823,7 +823,7 @@ function TrendCard({ activity, narrow = false }: {
     return (
       <section className="flex flex-col items-center justify-center gap-1 rounded-lg border border-border bg-surface px-2.5 py-1.5 h-full text-[11px] text-muted">
         <span>趋势强度待算</span>
-        <span className="text-[10px] text-muted/80">当前数据源未返回 60 日涨跌幅，恢复后自动出现</span>
+        <span className="text-[10px] text-muted/80">市值前 300 只日K样本扫描中，约 15 秒后自动出现</span>
       </section>
     )
   }
@@ -873,7 +873,9 @@ function TrendCard({ activity, narrow = false }: {
         </div>
       </div>
       <p className="mt-auto pt-1 text-[9.5px] leading-tight text-muted">
-        60日涨幅=现价/60交易日前收盘−1；港股免费源同样没有「站上 MA60」「新高新低」字段
+        {t.source === 'sample'
+          ? `样本=市值前 ${t.universe ?? 300} 只（与 52 周位置同批腾讯日K，非全市场）；60日涨幅=现价/60交易日前收盘−1，年初至今=现价/上年末收盘−1`
+          : '60日涨幅=现价/60交易日前收盘−1；港股免费源同样没有「站上 MA60」「新高新低」字段'}
       </p>
     </section>
   )

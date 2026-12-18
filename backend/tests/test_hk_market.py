@@ -576,3 +576,50 @@ def test_em_cooldown_short_circuits(monkeypatch):
     with pytest.raises(hk.HkMarketError, match="冷却"):
         hk._em_json("http://x", {})
     assert calls["n"] == 3
+
+
+# ===== 趋势强度样本兜底 =====
+def _mk_bars(n: int, *, start_year: int = 2025) -> list[dict]:
+    bars = []
+    for i in range(n):
+        # 最后一年切成跨年: 前半 2025, 后半 2026, 保证有上一年末收盘
+        year = start_year if i < n - 100 else start_year + 1
+        day = i % 28 + 1
+        month = (i // 28) % 12 + 1
+        bars.append({
+            "date": f"{year}-{month:02d}-{day:02d}",
+            "open": 10.0, "close": 10.0 + i * 0.1, "high": 11.0, "low": 9.0,
+            "volume": 1e6, "amount": 1e7, "change_pct": None,
+        })
+    bars.sort(key=lambda b: b["date"])
+    return bars
+
+
+def test_scan_position_computes_chg60_and_ytd(monkeypatch):
+    bars = _mk_bars(120)
+    monkeypatch.setattr(hk, "_daily_from_tencent", lambda symbol, days: bars)
+    item = hk._scan_position("00700")
+    assert item is not None
+    last = bars[-1]["close"]
+    base60 = bars[-61]["close"]
+    assert item["chg60"] == pytest.approx((last / base60 - 1) * 100, abs=1e-6)
+    prev_year = [b for b in bars if b["date"][:4] < bars[-1]["date"][:4]][-1]
+    assert item["ytd"] == pytest.approx((last / prev_year["close"] - 1) * 100, abs=1e-6)
+
+
+def test_scan_position_short_history_has_no_chg60(monkeypatch):
+    bars = _mk_bars(60)
+    monkeypatch.setattr(hk, "_daily_from_tencent", lambda symbol, days: bars)
+    item = hk._scan_position("00700")
+    assert item is not None
+    assert item["chg60"] is None
+    assert item["ytd"] is None  # 全部同一年, 无上一年末收盘
+
+
+def test_sample_trend_reads_position_state(monkeypatch):
+    assert hk._sample_trend() is None
+    hk._position_state["value"] = {"trend": {"n": 0}}
+    assert hk._sample_trend() is None
+    trend = {"n": 300, "up60_pct": 55.0, "source": "sample", "universe": 300}
+    hk._position_state["value"] = {"trend": trend}
+    assert hk._sample_trend() == trend

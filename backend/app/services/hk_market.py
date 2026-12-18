@@ -1610,6 +1610,22 @@ def _scan_position(symbol: str) -> dict | None:
             return None
         return last > sum(closes[-n:]) / n
 
+    # 60 日涨幅: 现价 / 60 交易日前收盘 − 1 (与 A 股/美股趋势强度同口径)
+    chg60 = None
+    if len(bars) >= 61:
+        base = bars[-61].get("close") or 0.0
+        if base > 0:
+            chg60 = (last / base - 1.0) * 100.0
+    # 年初至今: 现价 / 上一年最后一个交易日收盘 − 1 (当年上市的新股无样本)
+    ytd = None
+    last_year = str(bars[-1]["date"])[:4]
+    prev_year_close = None
+    for b in bars:
+        if str(b.get("date") or "")[:4] < last_year and (b.get("close") or 0) > 0:
+            prev_year_close = b["close"]
+    if prev_year_close:
+        ytd = (last / prev_year_close - 1.0) * 100.0
+
     return {
         "symbol": symbol,
         "pos": pos,
@@ -1617,6 +1633,8 @@ def _scan_position(symbol: str) -> dict | None:
         "ma20": above(20),
         "ma50": above(50),
         "ma200": above(200),
+        "chg60": chg60,
+        "ytd": ytd,
         "bars": len(bars),
         "last_date": bars[-1]["date"],
     }
@@ -1642,6 +1660,16 @@ def _summarize_constituent(samples: list[dict]) -> dict:
         out[f"ma{n}_base"] = len(vals)
         out[f"ma{n}_pct"] = round(up / len(vals) * 100, 1) if vals else None
     return out
+
+
+def _sample_trend() -> dict | None:
+    """趋势强度样本兜底: 东财全市场列表无 60 日涨跌幅 (f24/f25) 时,
+    复用 52 周位置后台扫描 (市值前 300 只腾讯日K) 的 60 日/年初至今涨幅。"""
+    value = _position_state.get("value")
+    if not isinstance(value, dict):
+        return None
+    trend = value.get("trend")
+    return trend if isinstance(trend, dict) and trend.get("n") else None
 
 
 def position_stats() -> dict:
@@ -1739,6 +1767,29 @@ def _refresh_position_async() -> None:
             ma50_pct, n50 = above_share("ma50")
             ma200_pct, n200 = above_share("ma200")
             last_date = max((s["last_date"] for s in samples), default=None)
+            chg60 = [s["chg60"] for s in samples if s.get("chg60") is not None]
+            ytd = [s["ytd"] for s in samples if s.get("ytd") is not None]
+            trend_buckets = []
+            for lo, hi in _TREND_BUCKETS:
+                cnt = sum(1 for v in chg60 if lo <= v < hi)
+                trend_buckets.append({
+                    "lo": None if lo <= -1e9 else lo,
+                    "hi": None if hi >= 1e9 else hi,
+                    "count": cnt,
+                    "pct": round(cnt / len(chg60) * 100, 1) if chg60 else None,
+                })
+            trend = {
+                "up60_pct": _pct(chg60, lambda v: v > 0),
+                "strong60_pct": _pct(chg60, lambda v: v >= _TREND_STRONG),
+                "deep60_pct": _pct(chg60, lambda v: v <= _TREND_DEEP),
+                "ytd_up_pct": _pct(ytd, lambda v: v > 0),
+                "median60": None if _median(chg60) is None else round(_median(chg60), 2),
+                "buckets": trend_buckets,
+                "n": len(chg60),
+                "ytd_n": len(ytd),
+                "source": "sample",
+                "universe": _POSITION_UNIVERSE,
+            }
             _position_state["value"] = {
                 "pending": False,
                 "as_of": datetime.now(HK_TZ).isoformat(timespec="seconds"),
@@ -1755,6 +1806,7 @@ def _refresh_position_async() -> None:
                     "ma20_n": n20, "ma50_n": n50, "ma200_n": n200,
                 },
                 "date": last_date,
+                "trend": trend,
             }
             _position_state["ts"] = time.time()
             _position_state["error"] = None
@@ -2028,6 +2080,13 @@ def overview() -> dict:
         for fut in futures.values():
             fut.cancel()
         executor.shutdown(wait=False, cancel_futures=True)
+
+    # 东财主源缺 60 日涨跌幅时 (降级新浪/腾讯源), 趋势强度用市值前 300 样本日K兜底
+    act = result.get("activity")
+    if isinstance(act, dict) and not (act.get("trend") or {}).get("n"):
+        sample_trend = _sample_trend()
+        if sample_trend:
+            result["activity"] = {**act, "trend": sample_trend}
 
     breadth_data = guarded("breadth", breadth)
     if breadth_data is None:

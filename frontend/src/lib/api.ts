@@ -3180,6 +3180,10 @@ export interface UsActivityStats {
     median60: number | null
     buckets: { lo: number | null; hi: number | null; count: number; pct: number | null }[]
     n: number
+    /** 港股降级源缺 60 日涨跌幅时, 用市值前 N 只日K样本兜底, source='sample' */
+    source?: string
+    universe?: number
+    ytd_n?: number
   }
   state: string | null
   half_day: boolean
