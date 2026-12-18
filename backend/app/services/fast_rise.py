@@ -310,6 +310,7 @@ class FastRiseMonitor:
                     "message": msg,
                     "price": float(row.get("close") or 0),
                     "change_pct": day_pct,
+                    "amount": round(amount, 0),  # 当日成交额 (元), 落库回测用
                     "signals": ["fast_rise"],
                     "severity": "warn",
                     # 触发背景，便于回溯与前端扩展

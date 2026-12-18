@@ -1713,9 +1713,20 @@ class QuoteService:
                 if stock_ready:
                     try:
                         from app.services.fast_rise import evaluate as fast_rise_evaluate
-                        rule_events += fast_rise_evaluate(
-                            eval_df, self._app_state.repo.store.data_dir, now=cn_now(),
+                        cn_now_dt = cn_now()
+                        fr_events = fast_rise_evaluate(
+                            eval_df, self._app_state.repo.store.data_dir, now=cn_now_dt,
                         )
+                        if fr_events:
+                            # 速涨事件落库 MySQL (stock.fast_rise_event), 供跨日统计与回测
+                            try:
+                                from app.services import fast_rise_store
+                                fast_rise_store.save_events(
+                                    "cn", cn_now_dt.date().isoformat(), fr_events, currency="CNY",
+                                )
+                            except Exception as e:  # noqa: BLE001
+                                logger.warning("速涨事件入库失败 (不影响告警): %s", e)
+                        rule_events += fr_events
                     except Exception as e:  # noqa: BLE001
                         logger.warning("速涨策略评估失败 (不影响其他告警): %s", e)
                 if rule_events:

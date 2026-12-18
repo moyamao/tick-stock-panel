@@ -35,7 +35,7 @@ from datetime import time as dtime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from app.services import us_market
+from app.services import fast_rise_store, us_market
 
 logger = logging.getLogger(__name__)
 
@@ -396,7 +396,15 @@ def _loop(monitor: UsFastRiseMonitor) -> None:
                 except Exception as exc:  # noqa: BLE001 - 单轮失败不退出, 下轮再试
                     err = str(exc)[:160]
                     logger.debug("[美股速涨] 报价拉取失败: %s", exc)
-                monitor.evaluate(rows, now=now, poll_error=err)
+                events = monitor.evaluate(rows, now=now, poll_error=err)
+                if events:
+                    # 触发事件同步落库 MySQL (stock.fast_rise_event), 供跨日统计与回测
+                    try:
+                        fast_rise_store.save_events(
+                            "us", now.date().isoformat(), events, currency="USD",
+                        )
+                    except Exception as exc:  # noqa: BLE001 - 入库失败不能影响监控
+                        logger.debug("[美股速涨] 事件入库异常: %s", exc)
         except Exception as exc:  # noqa: BLE001 - 采集线程绝不能退出
             logger.debug("[美股速涨] 循环异常: %s", exc)
         time.sleep(max(0.5, POLL_SECONDS - (time.time() - started)))
@@ -411,6 +419,13 @@ def start_monitor() -> None:
         _started = True
     monitor = get_monitor()
     monitor.mark_running()
+    # 进程重启后把当日 JSON 状态里已触发的事件补写进库 (幂等, 不丢重启前的事件)
+    try:
+        path = monitor._state_path()
+        if path is not None:
+            fast_rise_store.backfill_state_file("us", path, "USD")
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("[美股速涨] 启动补写事件失败: %s", exc)
     threading.Thread(target=_loop, args=(monitor,), name="us-fast-rise", daemon=True).start()
 
 
