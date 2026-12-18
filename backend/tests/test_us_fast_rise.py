@@ -164,6 +164,7 @@ def test_status_persists_events_across_instances(state_path):
     assert st["scope"] == "market"
     assert st["min_rise_pct"] == 2.0
     assert st["min_amount"] == 5e6
+    assert st["top_turnover_n"] == fr.TOP_TURNOVER_N == 800
     assert st["events"][0]["symbol"] == "NVDA"
     assert st["events"][0]["name"] == "英伟达"
     assert st["events"][0]["window_ret"] == pytest.approx(0.03)
@@ -188,3 +189,28 @@ def test_fetch_quotes_maps_tencent_fields(monkeypatch):
     assert rows[0]["price"] == 140.5
     assert rows[0]["change_pct"] == 2.1
     assert rows[0]["amount"] == 3.2e9
+
+
+def test_turnover_top_n_gate_filters_low_ranked_movers(state_path, monkeypatch):
+    """当日累计成交额必须进全市场 Top N: 成交额过 500 万但排名不够的票不推。"""
+    monkeypatch.setattr(fr, "TOP_TURNOVER_N", 3)
+    mon = UsFastRiseMonitor(state_path=state_path)
+    base = [
+        _row("BIG1", 10.0, amount=6e8),
+        _row("AAA", 10.0, amount=5e8),    # 第 2 名, 放行
+        _row("BIG3", 10.0, amount=4e8),   # 第 3 名 = 门槛
+        _row("LOW", 10.0, amount=3.5e8),  # 第 4 名
+        _row("LOW2", 10.0, amount=2.5e8),
+    ]
+    assert mon.evaluate(base, now=_at(10, 0, 0)) == []
+    assert mon.evaluate(base, now=_at(10, 0, 10)) == []
+    moved = [
+        _row("BIG1", 10.0, amount=6e8),
+        _row("AAA", 10.5, amount=5e8),
+        _row("BIG3", 10.0, amount=4e8),
+        _row("LOW", 10.6, amount=3.5e8),
+        _row("LOW2", 10.7, amount=2.5e8),
+    ]
+    events = mon.evaluate(moved, now=_at(10, 1, 0))
+    assert [e["symbol"] for e in events] == ["AAA"]
+    assert events[0]["amount_rank"] == 2

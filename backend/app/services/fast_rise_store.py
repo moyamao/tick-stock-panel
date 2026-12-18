@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
   window_ret DECIMAL(10,6) NOT NULL DEFAULT 0 COMMENT '1分钟窗口涨幅 比例, 0.025=+2.5%',
   change_pct DECIMAL(10,4) NOT NULL DEFAULT 0 COMMENT '当日涨跌幅 百分点, 5.12=+5.12%',
   amount DECIMAL(20,2) NOT NULL DEFAULT 0 COMMENT '当日累计成交额 (当地货币)',
+  amount_rank SMALLINT UNSIGNED NULL COMMENT '触发时当日累计成交额全市场排名 (1=最大)',
   currency CHAR(3) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT 'CNY/HKD/USD',
   day_kind VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT '强势延续/超跌反弹',
   tags VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT '标签, 逗号分隔',
@@ -82,16 +83,21 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
 
 _COLS = (
     "market", "trade_date", "ts_ms", "symbol", "name", "price", "window_ret",
-    "change_pct", "amount", "currency", "day_kind", "tags", "window_minutes",
+    "change_pct", "amount", "amount_rank", "currency", "day_kind", "tags", "window_minutes",
     "candidate_rank", "sector_name", "tier", "sector_rapid_count",
     "sector_window_ret", "sector_day_pct", "sector_median", "intraday_only",
+)
+# 旧表补列 (CREATE TABLE IF NOT EXISTS 不会给已存在的表加列)
+_ALTER_AMOUNT_RANK = (
+    f"ALTER TABLE {TABLE} ADD COLUMN amount_rank SMALLINT UNSIGNED NULL "
+    "COMMENT '触发时当日累计成交额全市场排名 (1=最大)' AFTER amount"
 )
 _INSERT_SQL = (
     f"INSERT INTO {TABLE} ({', '.join(_COLS)}) "
     f"VALUES ({', '.join(['%s'] * len(_COLS))}) "
     "ON DUPLICATE KEY UPDATE "
     "name=VALUES(name), price=VALUES(price), window_ret=VALUES(window_ret), "
-    "change_pct=VALUES(change_pct), amount=VALUES(amount), currency=VALUES(currency), "
+    "change_pct=VALUES(change_pct), amount=VALUES(amount), amount_rank=VALUES(amount_rank), currency=VALUES(currency), "
     "day_kind=VALUES(day_kind), tags=VALUES(tags), window_minutes=VALUES(window_minutes), "
     "candidate_rank=VALUES(candidate_rank), sector_name=VALUES(sector_name), "
     "tier=VALUES(tier), sector_rapid_count=VALUES(sector_rapid_count), "
@@ -134,6 +140,9 @@ def _connect():
     try:
         with conn.cursor() as cur:
             cur.execute(_DDL)
+            cur.execute(f"SHOW COLUMNS FROM {TABLE} LIKE 'amount_rank'")
+            if cur.fetchone() is None:
+                cur.execute(_ALTER_AMOUNT_RANK)
     except Exception as exc:  # noqa: BLE001
         with contextlib.suppress(Exception):
             conn.close()
@@ -207,6 +216,7 @@ def _build_rows(
             round(_num(ev.get("window_ret"), 0.0), 6),
             round(pct, 4),
             round(_num(ev.get("amount"), 0.0), 2),
+            int(_num(ev.get("amount_rank"), 0.0)) or None,
             (currency or "")[:3],
             str(ev.get("day_kind") or "")[:16],
             tags_str,

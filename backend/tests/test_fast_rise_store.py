@@ -57,7 +57,7 @@ def test_build_rows_normalizes_cn_pct_to_percent_points():
     ev = {
         "ts": 1796953969000, "symbol": "002123.SZ", "name": "梦网科技",
         "price": 8.14, "window_ret": 0.0252, "change_pct": 0.00123001,
-        "amount": 123456789.0, "day_kind": "强势延续", "tags": ["强+", "大票"],
+        "amount": 123456789.0, "amount_rank": 71, "day_kind": "强势延续", "tags": ["强+", "大票"],
         "window_minutes": 1, "candidate_rank": 2, "sector_name": "数字货币",
         "tier": "强+", "sector_rapid_count": 2, "sector_window_ret": 0.0233,
         "sector_day_pct": -0.0096, "sector_median": 0.0019, "intraday_only": False,
@@ -68,6 +68,7 @@ def test_build_rows_normalizes_cn_pct_to_percent_points():
     assert row["market"] == "cn" and row["trade_date"] == "2026-12-18"
     assert row["change_pct"] == pytest.approx(0.123, abs=1e-4)  # 0.00123 → 0.123 百分点
     assert row["window_ret"] == pytest.approx(0.0252, abs=1e-6)
+    assert row["amount_rank"] == 71  # 成交额门槛的排名落库, 回测可验证过滤条件
     assert row["tags"] == "强+,大票"
     assert row["currency"] == "CNY"
     assert row["candidate_rank"] == 2
@@ -92,6 +93,7 @@ def test_build_rows_hk_us_keep_percent_points_and_null_sector_fields():
     assert first["sector_name"] is None and first["tier"] is None
     assert first["intraday_only"] is None
     assert first["tags"] == ""
+    assert first["amount_rank"] is None  # 无排名 (历史事件) 写 NULL
 
 
 def test_build_rows_rank_resets_per_round_when_backfilling_day():

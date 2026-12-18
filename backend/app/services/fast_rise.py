@@ -46,6 +46,8 @@ from typing import Any
 
 import polars as pl
 
+from app.services import fast_rise_rank
+
 logger = logging.getLogger(__name__)
 
 # ── 判据参数（改这里就能调策略口径） ──────────────────────
@@ -79,6 +81,10 @@ MIN_SECTOR_MEDIAN = 0.0018        # 板块内窗口涨幅中位数 >= +0.18%：�
                                   # 1 分钟窗口下板块中位数 p99=0.244%, 0.18% ≈ p98，
                                   # 与 3 分钟口径 0.3%(≈p97) 选择性相当
 MIN_AMOUNT = 1e7                  # 当日成交额 >= 1000 万，滤掉几乎没有成交的票
+# 流动性闸门: 触发时当日累计成交额排全市场 Top N (动态门槛, 滤掉小票几笔单拉出来的
+# 伪异动)。A 股约 5500 只，Top500 门槛约 6 亿(12-17 实测); Top300 约 9.2 亿, 会把
+# 12-17 的 24 条信号砍到只剩 6 条, 偏严, 故取 500 (保留 10 条, 其余为 3~9 亿的中盘活跃票)
+TOP_TURNOVER_N = 500
 
 # ── 分级标签（只标注，不参与判定） ────────────────────────
 # 2026-12-10 用 2026 全年 198 个交易日 / 8975 条信号标定：
@@ -143,6 +149,12 @@ class FastRiseMonitor:
             return []
         if snapshot is None or snapshot.is_empty():
             return []
+
+        # 用全市场快照 (过滤前) 的成交额算 Top N 门槛: 不能只在已过滤的小池子里排
+        raw_amounts = (
+            snapshot["amount"].drop_nulls().to_list() if "amount" in snapshot.columns else []
+        )
+        cutoff, asc_amounts = fast_rise_rank.cutoff_and_rank(raw_amounts, TOP_TURNOVER_N)
 
         snap = self._prepare(snapshot)
         if snap.is_empty():
@@ -218,6 +230,9 @@ class FastRiseMonitor:
             .join(snap.select(extra_cols), on="symbol", how="left")
             .filter(pl.col("change_pct") > MIN_DAY_PCT)
         )
+        if cutoff > 0 and "amount" in detail.columns:
+            # 流动性闸门: 当日累计成交额全市场 Top N (不足 N 只时 cutoff=0 不过滤)
+            detail = detail.filter(pl.col("amount") >= cutoff)
 
         day = now.date()
         state = self._load_state(day)
@@ -311,6 +326,7 @@ class FastRiseMonitor:
                     "price": float(row.get("close") or 0),
                     "change_pct": day_pct,
                     "amount": round(amount, 0),  # 当日成交额 (元), 落库回测用
+                    "amount_rank": fast_rise_rank.rank_of(asc_amounts, amount),
                     "signals": ["fast_rise"],
                     "severity": "warn",
                     # 触发背景，便于回溯与前端扩展

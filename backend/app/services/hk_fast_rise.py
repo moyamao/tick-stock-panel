@@ -13,8 +13,9 @@
 - **不做板块广度约束**：A 股速涨依赖同花顺概念成分表（ext_gn_ths），港股没有
   等价的免费概念/行业成分源，硬凑会引入错误分类；改为全市场口径 —— 任何一只
   港股满足窗口涨幅即算候选，按窗口涨幅取前 2 只。页面会明确标注这个差异；
-- 流动性门槛按港元调为：股价 >= HK$1、当日成交额 >= 2,000 万港元（快照里
-  约 250 只满足，覆盖主板活跃票；A 股口径为 1,000 万元人民币）；
+- 流动性门槛按港元调为：股价 >= HK$1、当日成交额 >= 2,000 万港元，并且当日
+  累计成交额排全市场 Top 300（`TOP_TURNOVER_N`，动态门槛，滤掉小票几笔单拉出来
+  的伪异动）；
 - 行情用腾讯批量报价（60 只/次，8 并发，约 2,900 只 ~1.3 秒/轮）；
   标的列表复用 hk_market 的全市场快照（东财/新浪/磁盘三级兜底）。
 
@@ -34,7 +35,7 @@ from datetime import time as dtime
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from app.services import fast_rise_store, hk_market
+from app.services import fast_rise_rank, fast_rise_store, hk_market
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +51,7 @@ MIN_DAY_PCT = -6.0                # 当日涨跌幅（百分点）> -6%，崩盘
 DAY_UP = 0.0
 MIN_PRICE = 1.0
 MIN_AMOUNT = 2e7                  # 当日成交额 >= 2,000 万港元
+TOP_TURNOVER_N = 300              # 当日累计成交额全市场排名 Top N (流动性闸门, 滤掉小票异动)
 TAG_BIG_AMOUNT = 1e9              # 成交额 >= 10 亿港元标「大票」
 REFRESH_SECONDS = 60
 REPUSH_INTERVAL = 180
@@ -121,6 +123,10 @@ class HkFastRiseMonitor:
             snap = self._prepare(rows)
             if not snap:
                 return []
+            # 流动性闸门: 当日累计成交额全市场 Top N (不足 N 只时不过滤)
+            cutoff, asc_amounts = fast_rise_rank.cutoff_and_rank(
+                (amount for _s, _p, _pct, amount, _n in snap), TOP_TURNOVER_N,
+            )
             self._feed(snap, now)
             retw = self._window_returns(snap, now)
             if not retw:
@@ -135,11 +141,14 @@ class HkFastRiseMonitor:
                     continue
                 if price < MIN_PRICE or amount < MIN_AMOUNT:
                     continue
+                if amount < cutoff:
+                    continue
                 if pct <= MIN_DAY_PCT:
                     continue
                 cand.append({
                     "symbol": sym, "name": name, "price": price,
                     "change_pct": pct, "amount": amount,
+                    "amount_rank": fast_rise_rank.rank_of(asc_amounts, amount),
                     "window_ret": ret,
                 })
             if not cand:
@@ -163,6 +172,7 @@ class HkFastRiseMonitor:
                 "min_day_pct": round(MIN_DAY_PCT, 1),
                 "min_amount": MIN_AMOUNT,
                 "min_price": MIN_PRICE,
+                "top_turnover_n": TOP_TURNOVER_N,
                 "polled": self._polled,
                 "tracked": len(self._buf),
                 "warming": bool(session_active and not self._ready_at),
@@ -273,6 +283,7 @@ class HkFastRiseMonitor:
                 "window_ret": round(float(row["window_ret"]), 4),
                 "change_pct": round(day_pct, 2),
                 "amount": round(float(row["amount"]), 0),
+                "amount_rank": int(row.get("amount_rank") or 0),
                 "day_kind": "强势延续" if day_pct >= DAY_UP else "超跌反弹",
                 "tags": tags,
                 "window_minutes": WINDOW_MINUTES,

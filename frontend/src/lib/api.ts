@@ -3573,6 +3573,8 @@ export interface HkFastRiseEvent {
   /** 当日涨跌幅 (百分点, 与港股行情口径一致) */
   change_pct: number
   amount: number
+  /** 触发时当日累计成交额全市场排名 (1=最大; 0=未计算) */
+  amount_rank?: number
   day_kind: string
   tags: string[]
   window_minutes: number
@@ -3588,6 +3590,8 @@ export interface HkFastRiseStatus {
   min_day_pct: number
   min_amount: number
   min_price: number
+  /** 当日累计成交额全市场排名门槛 (Top N) */
+  top_turnover_n?: number
   polled: number
   tracked: number
   warming: boolean

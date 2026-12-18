@@ -90,6 +90,8 @@ def test_emits_top2_sorted_and_applies_filters(state_path):
     assert first["time"] == "10:01:00"
     assert first["price"] == 10.5
     assert isinstance(first["amount"], (int, float))
+    assert first["amount_rank"] == 2  # 全市场成交额: BBB 1.5e9 > AAA 5e7 (并列 3 只取最优名次)
+    assert second["amount_rank"] == 1
 
 
 def test_no_repush_within_60s_and_acceleration_repush(state_path):
@@ -161,6 +163,7 @@ def test_status_persists_events_across_instances(state_path):
     assert st["scope"] == "market"
     assert st["min_rise_pct"] == 2.0
     assert st["min_amount"] == 2e7
+    assert st["top_turnover_n"] == fr.TOP_TURNOVER_N == 300
     assert st["events"][0]["symbol"] == "00700"
     assert st["events"][0]["name"] == "腾讯控股"
     assert st["events"][0]["window_ret"] == pytest.approx(0.03)
@@ -194,3 +197,28 @@ def test_fetch_quotes_maps_tencent_fields(monkeypatch):
     assert rows[0]["price"] == 340.8
     assert rows[0]["change_pct"] == -0.35
     assert rows[0]["amount"] == 2.2e9
+
+
+def test_turnover_top_n_gate_filters_low_ranked_movers(state_path, monkeypatch):
+    """当日累计成交额必须进全市场 Top N: 成交额过 2000 万但排名不够的票不推。"""
+    monkeypatch.setattr(fr, "TOP_TURNOVER_N", 3)
+    mon = HkFastRiseMonitor(state_path=state_path)
+    base = [
+        _row("BIG1", 10.0, amount=6e8),
+        _row("AAA", 10.0, amount=5e8),    # 第 2 名, 放行
+        _row("BIG3", 10.0, amount=4e8),   # 第 3 名 = 门槛
+        _row("LOW", 10.0, amount=3.5e8),  # 第 4 名, 排名不够
+        _row("LOW2", 10.0, amount=2.5e8),
+    ]
+    assert mon.evaluate(base, now=_at(10, 0, 0)) == []
+    assert mon.evaluate(base, now=_at(10, 0, 10)) == []
+    moved = [
+        _row("BIG1", 10.0, amount=6e8),
+        _row("AAA", 10.5, amount=5e8),    # +5%
+        _row("BIG3", 10.0, amount=4e8),
+        _row("LOW", 10.6, amount=3.5e8),  # +6%, 排名第 4 → 剔除
+        _row("LOW2", 10.7, amount=2.5e8),  # +7%, 排名第 5 → 剔除
+    ]
+    events = mon.evaluate(moved, now=_at(10, 1, 0))
+    assert [e["symbol"] for e in events] == ["AAA"]
+    assert events[0]["amount_rank"] == 2
