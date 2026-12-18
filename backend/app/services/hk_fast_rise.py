@@ -7,7 +7,8 @@
   只在连续竞价时段评估：09:31-12:00 / 13:00-16:00（只跳过 09:30-09:31 开盘第 1
   分钟，从开盘第 2 分钟起算；午间休市清空缓冲，避免拿上午收盘价当基准）；
 - 同一只票 1 分钟内不重推；再次拉升要「比上次再高 1 个点」才提前补一条，
-  否则 3 分钟提醒一次；单票全天 5 次、全天 40 条、任意 30 分钟 15 条上限。
+  否则 3 分钟提醒一次；单票全天 5 次、全天 40 条、任意 30 分钟 15 条上限
+（开盘 5 分钟内—09:31-09:36 / 13:00-13:05—的推送不占 30 分钟滚动配额）。
 
 港股本地化改动:
 - **不做板块广度约束**：A 股速涨依赖同花顺概念成分表（ext_gn_ths），港股没有
@@ -62,6 +63,7 @@ REPUSH_DELTA = 0.01
 MAX_PUSH_PER_SYMBOL = 5
 MAX_PUSH_PER_DAY = 40
 MAX_PUSH_PER_30MIN = 15
+OPEN_EXEMPT_SECONDS = 300        # 开盘(每段交易时段开始)后前 5 分钟不占 30 分钟滚动配额
 TOP_N = 2
 BUFFER_MINUTES = 10
 SESSIONS = ((dtime(9, 31), dtime(12, 0)), (dtime(13, 0), dtime(16, 0)))
@@ -84,6 +86,21 @@ def _session_key(now: datetime) -> str | None:
 
 def in_session(now: datetime | None = None) -> bool:
     return _session_key(now or datetime.now(HK_TZ)) is not None
+
+
+def in_open_exempt(now: datetime) -> bool:
+    """是否为某段交易时段开盘后的前 5 分钟 (09:31-09:36 / 13:00-13:05)。
+
+    开盘 5 分钟内成交的速涨信号不计入 30 分钟滚动配额 (`state["times"]`),
+    否则开盘一波就会把配额吃光、后面整段静默; 全天 40 条与单票 5 次上限仍生效。
+    """
+    t = now.time()
+    for start, end in SESSIONS:
+        if start <= t <= end:
+            start_min = start.hour * 60 + start.minute
+            elapsed = (now.hour * 60 + now.minute - start_min) * 60 + now.second
+            return elapsed < OPEN_EXEMPT_SECONDS
+    return False
 
 
 class HkFastRiseMonitor:
@@ -277,16 +294,18 @@ class HkFastRiseMonitor:
         now_ts = int(now.timestamp())
         recent = [t for t in (state.get("times") or []) if now_ts - int(t) < 1800]
         state["times"] = recent
-        if len(recent) >= MAX_PUSH_PER_30MIN or state["count"] >= MAX_PUSH_PER_DAY:
+        if state["count"] >= MAX_PUSH_PER_DAY:
+            return []
+        # 开盘 5 分钟内推送不写入 times → 不占 30 分钟滚动配额 (全天/单票上限照常)
+        exempt = in_open_exempt(now)
+        if not exempt and len(recent) >= MAX_PUSH_PER_30MIN:
             return []
         events: list[dict] = []
         for row in cand:
             # 全天上限 / 30 分钟滚动配额都在循环内判, 一轮推多条时不会溢出上限 (7→9)
-            if (
-                len(events) >= TOP_N
-                or state["count"] >= MAX_PUSH_PER_DAY
-                or len(recent) + len(events) >= MAX_PUSH_PER_30MIN
-            ):
+            if len(events) >= TOP_N or state["count"] >= MAX_PUSH_PER_DAY:
+                break
+            if not exempt and len(recent) + len(events) >= MAX_PUSH_PER_30MIN:
                 break
             sym = row["symbol"]
             rec = state["symbols"].get(sym)
@@ -325,7 +344,8 @@ class HkFastRiseMonitor:
                 "last_ret": round(float(row["window_ret"]), 4),
             }
             state["count"] = int(state.get("count") or 0) + 1
-            state["times"].append(now_ts)
+            if not exempt:
+                state["times"].append(now_ts)
             state["events"].append(event)
         if events:
             state["events"] = state["events"][-_MAX_EVENTS:]

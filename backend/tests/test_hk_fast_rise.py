@@ -311,3 +311,32 @@ def test_30min_quota_strict_cap_no_overflow(state_path, monkeypatch):
 def test_30min_quota_raised_to_15():
     """港股/美股 30 分钟滚动配额放宽到 15 条 (A 股仍 8 条)。"""
     assert fr.MAX_PUSH_PER_30MIN == 15
+
+
+def test_open_5min_does_not_consume_30min_quota(state_path, monkeypatch):
+    """开盘 5 分钟 (09:31-09:36, 午市 13:00-13:05) 内的推送不占 30 分钟滚动配额。"""
+    monkeypatch.setattr(fr, "TOP_TURNOVER_N", 10)
+    monkeypatch.setattr(fr, "MAX_PUSH_PER_30MIN", 1)
+    assert fr.in_open_exempt(_at(9, 31, 0)) is True
+    assert fr.in_open_exempt(_at(9, 35, 59)) is True
+    assert fr.in_open_exempt(_at(9, 36, 0)) is False
+    assert fr.in_open_exempt(_at(13, 2, 0)) is True   # 午市开盘前 5 分钟同样不占
+    assert fr.in_open_exempt(_at(13, 5, 0)) is False
+    mon = HkFastRiseMonitor(state_path=state_path)
+    names = ("AAA", "BBB", "CCC", "DDD")
+    prices = {n: 10.0 for n in names}
+    spikes = {(9, 32, 0): ("AAA", 10.3), (9, 33, 0): ("BBB", 10.4),
+              (9, 38, 0): ("CCC", 10.5), (9, 39, 0): ("DDD", 10.6)}
+    events: list[dict] = []
+    t0 = _at(9, 31, 0)
+    for s in range(0, 10 * 60 + 1, 10):
+        now = t0 + timedelta(seconds=s)
+        hit = spikes.get((now.hour, now.minute, now.second))
+        if hit:
+            prices[hit[0]] = hit[1]
+        rows = [_row(n, prices[n], amount=5e8) for n in names]
+        events += mon.evaluate(rows, now=now)
+    assert [e["symbol"] for e in events] == ["AAA", "BBB", "CCC"]
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    assert len(state["times"]) == 1
+    assert state["count"] == 3
