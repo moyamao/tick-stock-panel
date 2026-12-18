@@ -13,8 +13,9 @@
 - **不做板块广度约束**：A 股速涨依赖同花顺概念成分表（ext_gn_ths），港股没有
   等价的免费概念/行业成分源，硬凑会引入错误分类；改为全市场口径 —— 任何一只
   港股满足窗口涨幅即算候选，按窗口涨幅取前 2 只。页面会明确标注这个差异；
-- 流动性门槛按「实时成交额排名」设定：股价 >= HK$1，且触发时点当日累计成交额
-  排全市场 Top 220（`TOP_TURNOVER_N`）；实测 8000 万港元大致对应第 212~217 名
+- 流动性门槛按「实时成交额排名」设定：股价 >= HK$1，总市值 >= 20 亿港元
+  （`MIN_MARKET_CAP`，滤掉细价小市值票），且触发时点当日累计成交额排全市场
+  Top 220（`TOP_TURNOVER_N`）；实测 8000 万港元大致对应第 212~217 名
   （12-15~12-18 四个交易日全市场日成交额，排名稳定），按名次取而不是按金额取，
   早盘成交额少时门槛自动降低、放量日自动抬高，不会出现上午一刀切没信号；
 - 行情用腾讯批量报价（60 只/次，8 并发，约 2,900 只 ~1.3 秒/轮）；
@@ -51,6 +52,7 @@ MIN_RISE = 0.02
 MIN_DAY_PCT = -6.0                # 当日涨跌幅（百分点）> -6%，崩盘票的技术性反抽不做
 DAY_UP = 0.0
 MIN_PRICE = 1.0
+MIN_MARKET_CAP = 2e9              # 总市值 >= 20 亿港元 (细价小市值妖股/仙股不推)
 MIN_AMOUNT = 1e7                  # 极低保底 (仅防快照不全时排名失真; 正常时段 Top N 门槛远高于此)
 TOP_TURNOVER_N = 220              # 当日累计成交额全市场排名 Top N (≈ 8,000 万港元, 12-15~12-18 实测 212~217 名)
 TAG_BIG_AMOUNT = 1e9              # 成交额 >= 10 亿港元标「大票」
@@ -130,6 +132,7 @@ class HkFastRiseMonitor:
                 (amount for _s, _p, _pct, amount, _n in snap), TOP_TURNOVER_N,
             )
             self._cutoff_amount = cutoff
+            caps = self._market_caps(rows)
             self._feed(snap, now)
             retw = self._window_returns(snap, now)
             if not retw:
@@ -143,6 +146,9 @@ class HkFastRiseMonitor:
                 if ret is None or ret < MIN_RISE:
                     continue
                 if price < MIN_PRICE or amount < MIN_AMOUNT:
+                    continue
+                cap = caps.get(sym, 0.0)
+                if 0 < cap < MIN_MARKET_CAP:  # 市值未知 (0) 时不误杀, 由成交额排名把关
                     continue
                 if amount < cutoff:
                     continue
@@ -175,6 +181,7 @@ class HkFastRiseMonitor:
                 "min_day_pct": round(MIN_DAY_PCT, 1),
                 "min_amount": MIN_AMOUNT,
                 "min_price": MIN_PRICE,
+                "min_market_cap": MIN_MARKET_CAP,
                 "top_turnover_n": TOP_TURNOVER_N,
                 "turnover_cutoff": round(self._cutoff_amount),  # 上一轮 Top N 的实际成交额门槛 (港元)
                 "polled": self._polled,
@@ -189,6 +196,20 @@ class HkFastRiseMonitor:
             }
 
     # ── 价格缓冲 ───────────────────────────────────────────
+    @staticmethod
+    def _market_caps(rows: list[dict]) -> dict[str, float]:
+        """symbol -> 总市值 (港元); 缺字段或非法值记 0 (视为未知)。"""
+        out: dict[str, float] = {}
+        for r in rows:
+            sym = str(r.get("symbol") or "").strip()
+            if not sym:
+                continue
+            try:
+                out[sym] = float(r.get("mkt_cap") or 0.0)
+            except (TypeError, ValueError):
+                out[sym] = 0.0
+        return out
+
     @staticmethod
     def _prepare(rows: list[dict]) -> list[tuple[str, float, float, float, str]]:
         out: list[tuple[str, float, float, float, str]] = []
@@ -362,9 +383,12 @@ def _fetch_quotes() -> list[dict]:
     """全市场港股报价: 标的列表复用 hk_market 快照 (三级兜底), 价格用新浪 rt_hk 实时报价
     (腾讯 qt.gtimg.cn 的港股报价实测滞后 ~15 分钟, 只能作兜底)。"""
     rows = hk_market._all_market_rows()
-    codes = list(dict.fromkeys(
-        str(r.get("f12") or "").strip() for r in rows if r.get("f12")
-    ))
+    # 总市值取自全市场快照的 f20 (东财/腾讯, 单位港元), 新浪实时报价没有市值字段
+    caps = {
+        str(r.get("f12") or "").strip(): float(r.get("f20") or 0.0)
+        for r in rows if r.get("f12")
+    }
+    codes = list(caps.keys())
     if not codes:
         return []
     quotes = hk_market.realtime_quote_map(codes)
@@ -380,6 +404,7 @@ def _fetch_quotes() -> list[dict]:
                 "price": float(price),
                 "change_pct": float(pct),
                 "amount": float(q.get("f6") or 0.0),
+                "mkt_cap": caps.get(code, 0.0),
             })
         except (TypeError, ValueError):
             continue

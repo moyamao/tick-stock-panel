@@ -3590,6 +3590,8 @@ export interface HkFastRiseStatus {
   min_day_pct: number
   min_amount: number
   min_price: number
+  /** 总市值门槛 (港股 20 亿港元 / 美股 5 亿美元) */
+  min_market_cap?: number
   /** 当日累计成交额全市场排名门槛 (Top N) */
   top_turnover_n?: number
   /** 港股: 上一轮 Top N 的实际成交额门槛 (港元) */

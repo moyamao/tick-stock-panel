@@ -20,10 +20,10 @@ def _at(h: int, m: int, s: int = 0) -> datetime:
 
 
 def _row(symbol: str, price: float, *, pct: float = 1.0, amount: float = 5e7,
-         name: str | None = None) -> dict:
+         name: str | None = None, mkt_cap: float = 2e10) -> dict:
     return {
         "symbol": symbol, "name": name or f"票{symbol}", "price": price,
-        "change_pct": pct, "amount": amount,
+        "change_pct": pct, "amount": amount, "mkt_cap": mkt_cap,
     }
 
 
@@ -260,3 +260,28 @@ def test_session_starts_at_second_minute_after_open():
     assert fr._session_key(_at(12, 0, 0)) == "2026-12-18:0"
     assert fr._session_key(_at(12, 0, 1)) is None
     assert fr._session_key(_at(13, 0, 0)) == "2026-12-18:1"
+
+
+def test_market_cap_gate_filters_micro_caps(state_path, monkeypatch):
+    """总市值门槛 (港股 20 亿港元): 低于门槛不推, 等于门槛放行, 市值未知 (0) 不误杀。"""
+    monkeypatch.setattr(fr, "TOP_TURNOVER_N", 10)  # 排名闸门放开, 单测市值门槛
+    mon = HkFastRiseMonitor(state_path=state_path)
+    base = [
+        _row("BIG", 10.0, amount=6e8, mkt_cap=5e10),   # 大市值, 放行
+        _row("EDGE", 10.0, amount=5e8, mkt_cap=2e9),  # 等于门槛, 放行
+        _row("TINY", 10.0, amount=4e8, mkt_cap=2e9 * 0.9),  # 略低于门槛, 剔除
+        _row("SMALL", 10.0, amount=3.5e8, mkt_cap=2e9 * 0.2),  # 微盘, 剔除
+        _row("NA", 10.0, amount=3e8, mkt_cap=0.0),     # 市值未知, 放行
+    ]
+    assert mon.evaluate(base, now=_at(10, 0, 0)) == []
+    assert mon.evaluate(base, now=_at(10, 0, 10)) == []
+    moved = [
+        _row("BIG", 10.0, amount=6e8, mkt_cap=5e10),
+        _row("EDGE", 10.3, amount=5e8, mkt_cap=2e9),
+        _row("TINY", 10.4, amount=4e8, mkt_cap=2e9 * 0.9),
+        _row("SMALL", 10.5, amount=3.5e8, mkt_cap=2e9 * 0.2),
+        _row("NA", 10.2, amount=3e8, mkt_cap=0.0),
+    ]
+    events = mon.evaluate(moved, now=_at(10, 1, 0))
+    assert sorted(e["symbol"] for e in events) == ["EDGE", "NA"]
+    assert mon.status()["min_market_cap"] == fr.MIN_MARKET_CAP == 2e9

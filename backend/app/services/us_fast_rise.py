@@ -12,9 +12,10 @@
 - **不做板块广度约束**：A 股速涨依赖同花顺概念成分表，美股没有等价的免费
   概念/行业成分源，改为全市场口径 —— 任何一只美股满足窗口涨幅即算候选，
   按窗口涨幅取前 2 只。页面会明确标注这个差异；
-- 流动性门槛按美元调为：股价 >= $1、当日成交额 >= 500 万美元，并且当日累计
-  成交额排全市场 Top 800（`TOP_TURNOVER_N`，美国 6200 只 ≈ 前 13%，门槛约
-  $1.4 亿；若直接套 300 只剩 254 只超大盘，信号会极少）；
+- 流动性门槛按美元调为：股价 >= $1、总市值 >= 5 亿美元（`MIN_MARKET_CAP`，
+  美国约一半标的市值不足 5 亿，微盘/仙股全滤掉）、当日成交额 >= 500 万美元，
+  并且当日累计成交额排全市场 Top 800（`TOP_TURNOVER_N`，美国 6200 只 ≈ 前 13%，
+  门槛约 $1.4 亿；若直接套 300 只剩 254 只超大盘，信号会极少）；
 - 行情用腾讯美股批量报价（120 只/次 × 6 并发，全市场约 6,200 只 ~2 秒/轮），
   与美股看盘的 tick / 全市场扫描同一数据源；
 - 无午间休市；仅按工作日 + 美东时段判定（不含美股节假日/半日市，与
@@ -51,6 +52,7 @@ MIN_RISE = 0.02
 MIN_DAY_PCT = -6.0                # 当日涨跌幅（百分点）> -6%，崩盘票的技术性反抽不做
 DAY_UP = 0.0
 MIN_PRICE = 1.0
+MIN_MARKET_CAP = 5e8              # 总市值 >= 5 亿美元 (微盘/仙股不推)
 MIN_AMOUNT = 5e6                  # 当日成交额 >= 500 万美元
 TOP_TURNOVER_N = 800              # 当日累计成交额全市场排名 Top N (美股 6200 只; 800≈13%, 门槛约 $1.4 亿)
 TAG_BIG_AMOUNT = 5e8              # 成交额 >= 5 亿美元标「大票」
@@ -129,6 +131,7 @@ class UsFastRiseMonitor:
             cutoff, asc_amounts = fast_rise_rank.cutoff_and_rank(
                 (amount for _s, _p, _pct, amount, _n in snap), TOP_TURNOVER_N,
             )
+            caps = self._market_caps(rows)
             self._feed(snap, now)
             retw = self._window_returns(snap, now)
             if not retw:
@@ -142,6 +145,9 @@ class UsFastRiseMonitor:
                 if ret is None or ret < MIN_RISE:
                     continue
                 if price < MIN_PRICE or amount < MIN_AMOUNT:
+                    continue
+                cap = caps.get(sym, 0.0)
+                if 0 < cap < MIN_MARKET_CAP:  # 市值未知 (0) 时不误杀, 由成交额排名把关
                     continue
                 if amount < cutoff:
                     continue
@@ -174,6 +180,7 @@ class UsFastRiseMonitor:
                 "min_day_pct": round(MIN_DAY_PCT, 1),
                 "min_amount": MIN_AMOUNT,
                 "min_price": MIN_PRICE,
+                "min_market_cap": MIN_MARKET_CAP,
                 "top_turnover_n": TOP_TURNOVER_N,
                 "polled": self._polled,
                 "tracked": len(self._buf),
@@ -187,6 +194,20 @@ class UsFastRiseMonitor:
             }
 
     # ── 价格缓冲 ───────────────────────────────────────────
+    @staticmethod
+    def _market_caps(rows: list[dict]) -> dict[str, float]:
+        """symbol -> 总市值 (美元); 缺字段或非法值记 0 (视为未知)。"""
+        out: dict[str, float] = {}
+        for r in rows:
+            sym = str(r.get("symbol") or "").strip()
+            if not sym:
+                continue
+            try:
+                out[sym] = float(r.get("mkt_cap") or 0.0)
+            except (TypeError, ValueError):
+                out[sym] = 0.0
+        return out
+
     @staticmethod
     def _prepare(rows: list[dict]) -> list[tuple[str, float, float, float, str]]:
         out: list[tuple[str, float, float, float, str]] = []
@@ -375,6 +396,7 @@ def _fetch_quotes() -> list[dict]:
                 "price": float(price),
                 "change_pct": float(pct),
                 "amount": float(r.get("f6") or 0.0),
+                "mkt_cap": float(r.get("f20") or 0.0),  # 总市值 = 现价 × 总股本 (美元)
             })
         except (TypeError, ValueError):
             continue
