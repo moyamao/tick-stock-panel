@@ -242,8 +242,9 @@ def test_market_cap_gate_filters_micro_caps(state_path, monkeypatch):
 
 
 def test_30min_quota_strict_cap_no_overflow(state_path, monkeypatch):
-    """任意 30 分钟最多 8 条: 已推 7 条时一轮 2 只候选也只能推 1 条, 不溢出到 9。"""
+    """任意 30 分钟最多 N 条: 配额只剩 1 个名额时, 一轮 2 只候选也只能推 1 条, 不溢出。"""
     monkeypatch.setattr(fr, "TOP_TURNOVER_N", 10)
+    monkeypatch.setattr(fr, "MAX_PUSH_PER_30MIN", 8)  # 用小配额验严格上限逻辑
     now = _at(10, 1, 0)
     times = [int((now - timedelta(seconds=30 * (i + 1))).timestamp()) for i in range(7)]
     state_path.write_text(json.dumps({
@@ -260,3 +261,8 @@ def test_30min_quota_strict_cap_no_overflow(state_path, monkeypatch):
     # 配额满后整轮静默
     assert mon.evaluate(moved, now=_at(10, 2, 0)) == []
     assert mon.status()["count"] == 8
+
+
+def test_30min_quota_raised_to_15():
+    """港股/美股 30 分钟滚动配额放宽到 15 条 (A 股仍 8 条)。"""
+    assert fr.MAX_PUSH_PER_30MIN == 15
