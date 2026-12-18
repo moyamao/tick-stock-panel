@@ -1196,7 +1196,8 @@ function FastRiseTable({ data, loading, onSelect }: {
 }
 
 export default function HkMarket() {
-  const [tab, setTab] = useState<ListTab>('gainers')
+  // null = 用户还没手动切过页签, 走自动定位: 今日有速涨信号 → 速涨, 否则 → 成交额榜
+  const [tab, setTab] = useState<ListTab | null>(null)
   const [symbol, setSymbol] = useState('00700')
   const [days, setDays] = useState<number>(180)
   const [mode, setMode] = useState<ViewMode>('intraday')
@@ -1258,9 +1259,15 @@ export default function HkMarket() {
       : null
 
   const data = overview.data
-  const rows = tab === 'fast_rise' ? [] : data?.rankings?.[tab] ?? []
   const fastRiseData = fastRise.data
   const fastRiseActive = !!fastRiseData?.session_active
+  // 默认定位: 速涨有今日记录(含盘中实时触发)就停在速涨, 没有就落到成交额榜;
+  // 速涨接口还没回来时先保持原默认(涨幅榜), 避免先闪一下成交额再跳到速涨。
+  const autoTab: ListTab = fastRiseData
+    ? (fastRiseData.count > 0 ? 'fast_rise' : 'turnover')
+    : 'gainers'
+  const activeTab: ListTab = tab ?? autoTab
+  const rows = activeTab === 'fast_rise' ? [] : data?.rankings?.[activeTab] ?? []
   const bars = useMemo(() => toOHLC(kline.data?.bars ?? []), [kline.data])
   const breadth = data?.breadth
   const sentiment = useMemo(() => computeSentiment(data), [data])
@@ -1360,7 +1367,7 @@ export default function HkMarket() {
                     key={t.id}
                     type="button"
                     onClick={() => setTab(t.id)}
-                    className={`rounded-md px-2 py-1 text-xs ${tab === t.id ? 'bg-elevated font-medium text-primary' : 'text-muted hover:text-secondary'}`}
+                    className={`rounded-md px-2 py-1 text-xs ${activeTab === t.id ? 'bg-elevated font-medium text-primary' : 'text-muted hover:text-secondary'}`}
                   >
                     {t.label}
                     {t.id === 'fast_rise' && !!fastRiseData?.count && (
@@ -1369,7 +1376,7 @@ export default function HkMarket() {
                   </button>
                 ))}
               </div>
-              {tab === 'fast_rise' ? (
+              {activeTab === 'fast_rise' ? (
                 <span className="flex items-center gap-2 text-[10px] text-muted">
                   <span className={`inline-flex items-center gap-1 ${fastRiseActive ? 'text-bull' : ''}`}>
                     <span className={`h-1.5 w-1.5 rounded-full ${fastRiseActive ? 'animate-pulse bg-bull' : 'bg-muted/50'}`} />
@@ -1380,13 +1387,13 @@ export default function HkMarket() {
                 <span className="text-[10px] text-muted">已过滤股价 &lt; HK$1 或成交额 &lt; 200万港元（仅当日有成交）</span>
               )}
             </div>
-            {tab === 'fast_rise' && fastRiseData?.error && (
+            {activeTab === 'fast_rise' && fastRiseData?.error && (
               <div className="border-b border-warning/30 bg-warning/5 px-3 py-1 text-[10px] text-warning">
                 本轮报价拉取异常：{fastRiseData.error}（下一轮自动重试）
               </div>
             )}
             <div className="max-h-[460px] overflow-auto">
-              {tab === 'fast_rise' ? (
+              {activeTab === 'fast_rise' ? (
                 <FastRiseTable
                   data={fastRiseData}
                   loading={fastRise.isLoading}
@@ -1407,7 +1414,7 @@ export default function HkMarket() {
                   <tbody>
                     {rows.map(row => (
                       <RankRow
-                        key={`${tab}-${row.symbol}`}
+                        key={`${activeTab}-${row.symbol}`}
                         row={row}
                         active={row.symbol === symbol}
                         onSelect={() => setSymbol(row.symbol)}
@@ -1424,7 +1431,7 @@ export default function HkMarket() {
                 </table>
               )}
             </div>
-            {tab === 'fast_rise' && (
+            {activeTab === 'fast_rise' && (
               <p className="border-t border-border px-3 py-1.5 text-[9.5px] leading-snug text-muted">
                 口径：最近 1 分钟涨幅 ≥{fastRiseData?.min_rise_pct ?? 2}%（10 秒桶价格缓冲，每 {fastRiseData?.poll_seconds ?? 8} 秒扫全市场腾讯批量报价）、当日涨跌幅 &gt; {fastRiseData?.min_day_pct ?? -6}%、股价 ≥ HK${fastRiseData?.min_price ?? 1}、当日成交额 ≥ {fmtHkd(fastRiseData?.min_amount ?? 2e7)}；同一只票 1 分钟内不重推，再涨 1 个点才提前补推，否则 3 分钟提醒一次；单票上限 5 次/日、全天上限 40 条。港股没有同花顺概念成分数据，未做 A 股「板块内 ≥2 只同时拉升」的广度约束，为全市场口径；仅供盘中观察，不构成买卖信号。
               </p>
