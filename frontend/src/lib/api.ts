@@ -3476,6 +3476,87 @@ export interface UsTick {
   quote_time: string
 }
 
+// ===== 港股看盘 (旁挂页, 与 A 股链路无关) =====
+
+export type HkQuoteRow = UsQuoteRow
+export type HkIndexTile = UsIndexTile
+export type HkSentimentSample = UsSentimentSample
+
+export interface HkBreadth extends UsBreadth {
+  /** 统计样本为当日有成交标的 (东财列表含约一半停牌/零成交壳股, 已剔除) */
+}
+
+export interface HkVolumeStats extends UsVolumeStats {
+  /** 港股用指数成交额 (HKD) 口径, 盘中不给节奏倍数 */
+  basis: string
+}
+
+export interface HkActivityStats extends UsActivityStats {}
+export interface HkDispatchStats extends UsDispatchStats {}
+export interface HkVolatilityStats extends UsVolatilityStats {}
+export interface HkPositionStats extends UsPositionStats {}
+export interface HkFearGreed extends UsFearGreed {}
+export interface HkIndexMa extends UsIndexMa {}
+export interface HkConstituentBreadth extends UsConstituentBreadth {}
+
+export interface HkMarketState {
+  state: 'open' | 'pre' | 'break' | 'closed'
+  label: string
+  /** 与 hk_time 同值, 保留 et_* 字段便于与美股页共用组件 */
+  et_time: string
+  et_date: string
+  hk_time: string
+  hk_date: string
+}
+
+export interface HkOverview {
+  as_of: string
+  source: string
+  market: HkMarketState
+  indices: HkIndexTile[]
+  breadth: HkBreadth | null
+  sentiment?: HkSentimentSample | null
+  volume_stats?: HkVolumeStats | null
+  activity?: HkActivityStats | null
+  dispatch?: HkDispatchStats | null
+  volatility?: HkVolatilityStats | null
+  fear_greed?: HkFearGreed | null
+  index_ma?: HkIndexMa[]
+  constituent?: HkConstituentBreadth | null
+  position?: HkPositionStats | null
+  rankings: {
+    gainers: HkQuoteRow[]
+    losers: HkQuoteRow[]
+    turnover: HkQuoteRow[]
+    volume: HkQuoteRow[]
+  }
+  errors: Record<string, string>
+  stale?: string[]
+  degraded?: boolean
+  /** eastmoney 主源 / sina 备用源 / snapshot 磁盘快照 */
+  scan_source?: 'eastmoney' | 'sina' | 'snapshot' | null
+  took_ms: number
+}
+
+export type HkBar = UsBar
+
+export interface HkKline {
+  symbol: string
+  name: string
+  source: string
+  live_bar: boolean
+  bars: HkBar[]
+}
+
+/** 分时点: 港股 09:30-12:00 + 13:00-16:00 共 330 分钟, time 为香港墙钟 "HH:MM"。 */
+export type HkIntradayBar = UsIntradayBar
+
+export interface HkIntraday extends Omit<UsIntraday, 'market'> {
+  market?: HkMarketState
+}
+
+export type HkTick = UsTick
+
 // ===== API surface =====
 function listQuoteParams(extColumns?: string, includeEvents = false, asOf?: string): string {
   const params = new URLSearchParams()
@@ -3498,6 +3579,19 @@ export const api = {
   usTick: (symbols: string[]) =>
     request<{ rows: UsTick[]; as_of: UsMarketState }>(
       `/api/us/tick?symbols=${encodeURIComponent(symbols.join(','))}`,
+      { quiet: true },
+    ),
+
+  hkOverview: () => request<HkOverview>('/api/hk/overview', { quiet: true }),
+  hkKline: (symbol: string, days = 180) =>
+    request<HkKline>(`/api/hk/kline?symbol=${encodeURIComponent(symbol)}&days=${days}`, { quiet: true }),
+  hkQuote: (symbols: string[]) =>
+    request<{ rows: HkQuoteRow[] }>(`/api/hk/quote?symbols=${encodeURIComponent(symbols.join(','))}`, { quiet: true }),
+  hkIntraday: (symbol: string) =>
+    request<HkIntraday>(`/api/hk/intraday?symbol=${encodeURIComponent(symbol)}`, { quiet: true }),
+  hkTick: (symbols: string[]) =>
+    request<{ rows: HkTick[]; as_of: HkMarketState }>(
+      `/api/hk/tick?symbols=${encodeURIComponent(symbols.join(','))}`,
       { quiet: true },
     ),
 

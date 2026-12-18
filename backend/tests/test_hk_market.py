@@ -1,0 +1,578 @@
+"""港股看盘服务的纯逻辑测试 (不触网)。
+
+外部接口全部 monkeypatch 掉: 这里验证的是口径 —— 零成交标的过滤 (港股约一半
+列表是停牌/零成交壳股)、午间休市 330 分钟分时、腾讯日K第 8 位成交额、量能 63
+日中位、VHSI 分位、情绪指数合成与落盘, 以及新浪备用源的字段映射。
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+import pytest
+
+from app.services import hk_market as hk
+from app.services.hk_market import HK_TZ
+
+
+@pytest.fixture(autouse=True)
+def _clear_cache(monkeypatch):
+    monkeypatch.setattr(hk, "_rows_disk_path", lambda: None)
+    monkeypatch.setattr(hk, "_fg_history_path", lambda: None)
+    hk._cache.clear()
+    hk._em_state.update(streak=0, until=0.0, cool=hk._EM_COOLDOWN)
+    hk._position_state.update(pending=False, ts=0.0, value=None, error=None, progress=(0, 0))
+    hk._const_state.update(pending=False, ts=0.0, value=None, error=None, progress=(0, 0))
+    yield
+    hk._cache.clear()
+    hk._em_state.update(streak=0, until=0.0, cool=hk._EM_COOLDOWN)
+    hk._position_state.update(pending=False, ts=0.0, value=None, error=None, progress=(0, 0))
+    hk._const_state.update(pending=False, ts=0.0, value=None, error=None, progress=(0, 0))
+
+
+def _row(
+    code: str, pct: float, *, amount: float = 1e8, price: float = 10.0,
+    cap: float = 1e9, turnover: float = 1.0, vol_ratio: float = 1.0,
+    name: str = "X",
+) -> dict:
+    """东财港股列表一行 (f 字段口径)。amount=0 模拟停牌/零成交。"""
+    return {
+        "f2": price, "f3": pct, "f4": pct * price / 100, "f5": 1e6, "f6": amount,
+        "f8": turnover, "f10": vol_ratio, "f12": code, "f13": 128, "f14": name,
+        "f15": price, "f16": price, "f17": price, "f18": price, "f20": cap, "f21": cap,
+        "f24": 5.0, "f25": 10.0, "f124": 1,
+    }
+
+
+def _tx_fields(**overrides) -> list[str]:
+    fields = [""] * 40
+    fields[1] = overrides.get("name", "腾讯控股")
+    fields[2] = overrides.get("code", "00700")
+    fields[3] = str(overrides.get("price", 380.0))
+    fields[4] = str(overrides.get("prev", 375.0))
+    fields[5] = str(overrides.get("open", 376.0))
+    fields[6] = str(overrides.get("volume", 123456))
+    fields[30] = overrides.get("time", "2026/12/18 10:05:00")
+    fields[31] = str(overrides.get("change", 5.0))
+    fields[32] = str(overrides.get("pct", 1.33))
+    fields[33] = str(overrides.get("high", 382.0))
+    fields[34] = str(overrides.get("low", 374.0))
+    fields[37] = str(overrides.get("amount", 123456789.0))
+    return fields
+
+
+# ===== 代码归一与字段映射 =====
+def test_norm_symbol_variants():
+    assert hk._norm_symbol("700") == "00700"
+    assert hk._norm_symbol("hk00700") == "00700"
+    assert hk._norm_symbol("0700.HK") == "00700"
+    assert hk._norm_symbol("HSI") == "HSI"
+    assert hk._norm_symbol("vHSI") == "VHSI"
+
+
+def test_tx_code_and_em_secid():
+    assert hk._tx_code("00700") == "hk00700"
+    assert hk._tx_code("HSI") == "hkHSI"
+    assert hk._em_secid("00700") == "128.00700"
+    assert hk._em_secid("HSI") == "100.HSI"
+    with pytest.raises(hk.HkMarketError):
+        hk._em_secid("BAD")
+
+
+def test_parse_tencent_quote_maps_hk_fields():
+    item = hk._parse_tencent_quote(_tx_fields())
+    assert item["symbol"] == "00700"
+    assert item["name"] == "腾讯控股"
+    assert item["price"] == pytest.approx(380.0)
+    assert item["change_pct"] == pytest.approx(1.33)
+    assert item["amount"] == pytest.approx(123456789.0)
+    assert item["quote_time"] == "2026/12/18 10:05:00"
+
+
+def test_parse_tencent_quote_falls_back_to_computed_pct():
+    fields = _tx_fields(pct="")
+    item = hk._parse_tencent_quote(fields)
+    assert item["change_pct"] == pytest.approx((380.0 / 375.0 - 1) * 100)
+
+
+# ===== 交易时段 =====
+@pytest.mark.parametrize(
+    ("hour", "minute", "weekday", "expected"),
+    [
+        (8, 59, 0, "closed"),
+        (9, 0, 0, "pre"),
+        (9, 29, 0, "pre"),
+        (9, 30, 0, "open"),
+        (11, 59, 0, "open"),
+        (12, 0, 0, "break"),
+        (12, 59, 0, "break"),
+        (13, 0, 0, "open"),
+        (15, 59, 0, "open"),
+        (16, 0, 0, "closed"),
+        (10, 0, 5, "closed"),
+    ],
+)
+def test_market_state_boundaries(hour, minute, weekday, expected):
+    # 2026-12-14 是周一
+    day = 14 + weekday
+    now = datetime(2026, 12, day, hour, minute, tzinfo=HK_TZ)
+    assert hk.market_state(now)["state"] == expected
+
+
+def test_market_state_break_label():
+    now = datetime(2026, 12, 18, 12, 30, tzinfo=HK_TZ)
+    state = hk.market_state(now)
+    assert state["state"] == "break"
+    assert state["label"] == "午间休市"
+
+
+def test_session_minutes_covers_330_without_lunch():
+    minutes = hk._session_minutes()
+    assert len(minutes) == hk.HK_SESSION_MINUTES == 330
+    assert minutes[0] == "09:30"
+    assert minutes[149] == "11:59"
+    assert minutes[150] == "13:00"
+    assert minutes[-1] == "15:59"
+    assert "12:00" not in minutes and "12:30" not in minutes
+
+
+def test_session_progress_break_and_close(monkeypatch):
+    assert hk._session_progress({"state": "break"}) == pytest.approx(150 / 330 * 100, abs=0.1)
+    assert hk._session_progress({"state": "pre"}) == 0.0
+
+    class _AfterClose(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 18, 16, 30, tzinfo=HK_TZ)
+
+    monkeypatch.setattr(hk, "datetime", _AfterClose)
+    assert hk._session_progress({"state": "closed"}) == 100.0
+
+
+# ===== 零成交过滤与广度 =====
+def test_traded_rows_drops_zero_amount():
+    rows = [
+        _row("00001", 1.0, amount=1e8),
+        _row("00002", 0.0, amount=0.0),
+        _row("00003", -1.0, amount=None),
+    ]
+    out = hk._traded_rows(rows)
+    assert [r["f12"] for r in out] == ["00001"]
+
+
+def test_compute_breadth_filters_zero_amount_and_counts(monkeypatch):
+    rows = [
+        _row("00001", 4.0, amount=1e8),
+        _row("00002", -1.5, amount=5e7),
+        _row("00003", 0.0, amount=1e7),
+        _row("00004", 4.0, amount=0.0),      # 零成交: 不得计入
+        _row("00005", -8.0, amount=0.0),     # 零成交: 不得计入
+    ]
+    monkeypatch.setattr(hk, "_all_market_rows", lambda: rows)
+    b = hk.compute_breadth()
+    assert b["total"] == 3
+    assert (b["up"], b["down"], b["flat"]) == (1, 1, 1)
+    assert b["up_pct"] == pytest.approx(33.33, abs=0.01)
+    assert b["median_pct"] == pytest.approx(0.0)
+    assert b["avg_pct"] == pytest.approx(0.83, abs=0.01)
+    assert b["strong_up"] == 1
+    assert b["strong_down"] == 0
+    assert sum(d["count"] for d in b["distribution"]) == 3
+
+
+def test_pct_band_rows_half_open_boundaries():
+    values = [-5.0, -3.0, -1.0, 0.0, 1.0, 3.0, 5.0]
+    bands = {d["label"]: d["count"] for d in hk._pct_band_rows(values)}
+    assert bands["<-5%"] == 0
+    assert bands["-5~-3%"] == 1   # -5 含
+    assert bands["-3~-1%"] == 1
+    assert bands["-1~0%"] == 1
+    assert bands["0~1%"] == 1
+    assert bands["1~3%"] == 1
+    assert bands["3~5%"] == 1
+    assert bands[">5%"] == 1      # 5 含
+
+
+# ===== 榜单 =====
+def test_ranking_filters_penny_and_illiquid(monkeypatch):
+    rows = [
+        _row("00001", 5.0, price=0.5, amount=1e8),      # 细价股: 剔除
+        _row("00002", 4.0, price=10.0, amount=1e6),     # 成交额不足: 剔除
+        _row("00003", 3.0, price=10.0, amount=1e8),
+        _row("00004", 8.0, price=20.0, amount=5e7),
+        _row("00005", 9.0, price=20.0, amount=0.0),     # 零成交: 剔除
+    ]
+    monkeypatch.setattr(hk, "_all_market_rows", lambda: rows)
+    out = hk.ranking("gainers")
+    assert [r["symbol"] for r in out] == ["00004", "00003"]
+
+
+def test_ranking_sorts_by_amount_for_turnover(monkeypatch):
+    rows = [
+        _row("00001", 1.0, amount=5e7),
+        _row("00002", 1.0, amount=9e8),
+        _row("00003", 1.0, amount=2e8),
+    ]
+    monkeypatch.setattr(hk, "_all_market_rows", lambda: rows)
+    out = hk.ranking("turnover")
+    assert [r["symbol"] for r in out] == ["00002", "00003", "00001"]
+
+
+# ===== 活跃度 / 背离 =====
+def test_activity_stats_only_counts_traded_rows(monkeypatch):
+    rows = [
+        _row("00001", 1.0, amount=1e8, turnover=6.0, vol_ratio=2.0),
+        _row("00002", 2.0, amount=1e8, turnover=4.0, vol_ratio=1.8),
+        _row("00003", 0.0, amount=0.0, turnover=0.0, vol_ratio=0.0),  # 零成交不计
+        _row("00004", 0.0, amount=0.0, turnover=99.0, vol_ratio=99.0),
+    ]
+    monkeypatch.setattr(hk, "_all_market_rows", lambda: rows)
+    a = hk.activity_stats()
+    assert a["total"] == 2
+    assert a["turnover"]["n"] == 2
+    assert a["turnover"]["median"] == pytest.approx(5.0)
+    assert a["turnover"]["high_count"] == 1
+    assert a["vol_ratio"]["n"] == 2
+    assert a["vol_ratio"]["median"] == pytest.approx(1.9)
+    assert a["today"]["up5_count"] == 0
+    assert a["trend"]["n"] == 2
+    assert a["trend"]["up60_pct"] == 100.0
+
+
+def test_dispatch_stats_excludes_zero_amount(monkeypatch):
+    rows = [
+        _row("00001", 2.0, amount=1e8, cap=1e11),
+        _row("00002", 1.0, amount=1e8, cap=1e11),
+        _row("00003", -5.0, amount=0.0, cap=1e11),   # 零成交: 不拉低等权/加权
+    ]
+    monkeypatch.setattr(hk, "_all_market_rows", lambda: rows)
+    d = hk.dispatch_stats()
+    assert d["n"] == 2
+    assert d["equal_n"] == 2
+    assert d["weighted_pct"] == pytest.approx(1.5, abs=0.01)
+    assert d["equal_pct"] == pytest.approx(1.5, abs=0.01)
+    assert d["median_pct"] == pytest.approx(1.5, abs=0.01)
+    assert d["divergence"] == pytest.approx(0.0, abs=0.01)
+    assert d["count_up_pct"] == 100.0
+
+
+def test_dispatch_equal_weight_excludes_small_caps(monkeypatch):
+    rows = [
+        _row("00001", 10.0, cap=2e10, amount=1e8),
+        _row("00002", -10.0, cap=5e9, amount=1e8),   # 低于 100 亿: 不进等权
+    ]
+    monkeypatch.setattr(hk, "_all_market_rows", lambda: rows)
+    d = hk.dispatch_stats()
+    assert d["equal_n"] == 1
+    assert d["equal_pct"] == pytest.approx(10.0)
+    assert d["weighted_pct"] == pytest.approx((10.0 * 2e10 - 10.0 * 5e9) / 2.5e10)
+
+
+# ===== 情绪取样 =====
+def test_sentiment_sample_drops_small_cap_and_illiquid(monkeypatch):
+    rows = [
+        _row("00001", 3.0, cap=5e9, amount=1e8),
+        _row("00002", 2.0, cap=5e9, amount=1e8),
+        _row("00007", 1.0, cap=5e9, amount=1e8),
+        _row("00003", 9.0, cap=1e9, amount=1e8),     # 市值不足 20 亿
+        _row("00004", 8.0, cap=5e9, amount=1e7),     # 成交额不足 2000 万
+        _row("00005", -2.0, cap=5e9, amount=1e8),
+        _row("00006", -1.5, cap=5e9, amount=1e8),
+        _row("00008", -1.0, cap=5e9, amount=1e8),
+    ]
+    monkeypatch.setattr(hk, "_all_market_rows", lambda: rows)
+    s = hk.sentiment_sample()
+    assert s["n_gain"] == 3
+    assert s["n_lose"] == 3
+    assert s["gain_pct"] == pytest.approx(2.0)
+    assert s["lose_pct"] == pytest.approx(-1.5)
+    assert s["mid_pct"] == pytest.approx(0.25)
+
+
+def test_sentiment_sample_allows_missing_cap_from_sina(monkeypatch):
+    rows = [
+        {**_row("00001", 3.0, amount=1e8), "f20": None},
+        {**_row("00002", 2.0, amount=1e8), "f20": None},
+        {**_row("00003", 1.0, amount=1e8), "f20": None},
+        {**_row("00004", -2.0, amount=1e8), "f20": None},
+        {**_row("00005", -1.0, amount=1e8), "f20": None},
+        {**_row("00006", -1.0, amount=1e8), "f20": None},
+    ]
+    monkeypatch.setattr(hk, "_all_market_rows", lambda: rows)
+    s = hk.sentiment_sample()
+    assert s["n_gain"] == 3 and s["n_lose"] == 3
+    assert s["mid_pct"] == pytest.approx((2.0 + -1.0) / 2)
+
+
+# ===== 分时 / 日K =====
+def test_intraday_diffs_cumulative_amount_and_volume(monkeypatch):
+    full = "hk00700"
+    payload = {
+        "data": {
+            full: {
+                "data": {
+                    "date": "20261218",
+                    "data": [
+                        "0930 380.0 100 38000",
+                        "0931 381.0 300 114200",
+                        "1300 382.0 500 190500",
+                    ],
+                },
+                "qt": {full: _tx_fields()},
+            }
+        }
+    }
+    monkeypatch.setattr(hk, "_http_json_url", lambda url, timeout=10.0: payload)
+    out = hk._intraday_from_tencent("00700")
+    bars = out["bars"]
+    assert out["date"] == "2026-12-18"
+    assert bars[0]["time"] == "09:30"
+    assert bars[1]["time"] == "09:31"
+    assert bars[1]["volume"] == pytest.approx(200.0)
+    assert bars[1]["amount"] == pytest.approx(76200.0)
+    assert bars[1]["cum_amount"] == pytest.approx(114200.0)
+    assert bars[1]["avg"] == pytest.approx(114200.0 / 300.0)
+    # 午休 12:00-12:59 不产生分钟, 13:00 直接接上
+    times = [b["time"] for b in bars]
+    assert "12:00" not in times
+    assert times[times.index("11:59") + 1] == "13:00"
+    # 11:59 之前无成交的分钟用最后价补, 量为 0
+    gap = next(b for b in bars if b["time"] == "10:00")
+    assert gap["volume"] == 0.0
+    assert gap["price"] == pytest.approx(381.0)
+
+
+def test_daily_from_tencent_reads_ohlc_and_amount_wan(monkeypatch):
+    full = "hk00700"
+    payload = {
+        "data": {
+            full: {
+                "qfqday": [
+                    ["2026-12-16", "370.0", "372.0", "374.0", "368.0", "1000", {}, "0.1", "37200"],
+                    ["2026-12-17", "372.0", "375.0", "377.0", "371.0", "1200", {}, "0.1", "45000"],
+                ]
+            }
+        }
+    }
+    monkeypatch.setattr(hk, "_http_json_url", lambda url, timeout=15.0: payload)
+    bars = hk._daily_from_tencent("00700", 60)
+    assert len(bars) == 2
+    assert bars[0]["open"] == 370.0 and bars[0]["close"] == 372.0
+    assert bars[0]["high"] == 374.0 and bars[0]["low"] == 368.0
+    assert bars[0]["amount"] == pytest.approx(3.72e8)
+    assert bars[1]["change_pct"] == pytest.approx((375.0 / 372.0 - 1) * 100, abs=0.01)
+
+
+def test_tencent_index_amounts_uses_col8_not_col5(monkeypatch):
+    payload = {
+        "data": {
+            "hkHSI": {
+                "day": [
+                    ["2026-12-17", "22000", "22100", "22200", "21900", "999999", {}, "0", "1900000"],
+                ]
+            }
+        }
+    }
+    monkeypatch.setattr(hk, "_http_json_url", lambda url, timeout=15.0: payload)
+    rows = hk._tencent_index_amounts("hkHSI", 5)
+    assert rows == [("2026-12-17", 1900000 * 10000.0)]
+
+
+# ===== 量能 / 波动率 =====
+def test_volume_stats_ratio_vs_63d_median_and_no_pace_intraday(monkeypatch):
+    hist = [(f"2026-09-{i:02d}", 100.0) for i in range(1, 32)]
+    hist += [(f"2026-10-{i:02d}", 100.0) for i in range(1, 32)]
+    hist += [("2026-12-18", 250.0)]
+    monkeypatch.setattr(hk, "_tencent_index_amounts", lambda full, count=73: hist)
+    monkeypatch.setattr(
+        hk,
+        "market_state",
+        lambda: {"state": "open", "label": "盘中", "hk_date": "2026-12-18",
+                 "hk_time": "2026-12-18 10:00:00", "et_date": "2026-12-18"},
+    )
+    monkeypatch.setattr(hk, "_session_progress", lambda state: 10.0)
+    out = hk.volume_stats()
+    item = out["items"][0]
+    assert item["is_today"] is True
+    assert item["ratio"] == pytest.approx(2.5)
+    assert item["pace_ratio"] is None      # 盘中不给折算, 避免早盘虚高
+    assert out["avg_ratio"] == pytest.approx(2.5)
+    assert out["baseline_days"] == 63
+    assert out["curve"]["available"] is False
+    assert out["curve"]["points"] == hk.HK_SESSION_MINUTES + 1
+
+
+def test_volume_stats_after_close_gives_pace(monkeypatch):
+    hist = [("2026-09-01", 100.0)] * 62 + [("2026-12-18", 150.0)]
+    monkeypatch.setattr(hk, "_tencent_index_amounts", lambda full, count=73: hist)
+    monkeypatch.setattr(
+        hk,
+        "market_state",
+        lambda: {"state": "closed", "label": "休市", "hk_date": "2026-12-18",
+                 "hk_time": "2026-12-18 16:30:00", "et_date": "2026-12-18"},
+    )
+    monkeypatch.setattr(hk, "_session_progress", lambda state: 100.0)
+    out = hk.volume_stats()
+    item = out["items"][0]
+    assert item["pace_ratio"] == pytest.approx(1.5)
+    assert item["typical_share"] == pytest.approx(100.0)
+
+
+def test_volatility_stats_vhsi_percentile_excludes_today(monkeypatch):
+    bars = [{"date": f"2026-01-{i:02d}", "close": 20.0} for i in range(1, 21)]
+    bars.append({"date": "2026-12-18", "close": 18.0})
+    monkeypatch.setattr(hk, "tencent_quote", lambda symbol: {
+        "symbol": "VHSI", "price": 18.0, "prev_close": 19.0,
+        "high": 18.5, "low": 17.5, "quote_time": "2026/12/18 10:00:00",
+    })
+    monkeypatch.setattr(hk, "_daily_from_tencent", lambda symbol, days: bars)
+    out = hk.volatility_stats()
+    v = out["vix"]
+    assert v["last"] == 18.0
+    assert v["prev"] == pytest.approx(19.0)
+    assert v["pct_1y"] == pytest.approx(0.0)
+    assert v["ma20"] == pytest.approx(20.0)
+    assert out["term"]["label"] == "无期限数据"
+
+
+# ===== 情绪指数合成 =====
+def test_fear_greed_stats_composite_and_persist(monkeypatch):
+    tmp = Path(tempfile.mkdtemp()) / "fear_greed_history.json"
+    monkeypatch.setattr(hk, "_fg_history_path", lambda: tmp)
+    monkeypatch.setattr(
+        hk,
+        "market_state",
+        lambda: {"state": "open", "label": "盘中", "hk_date": "2026-12-18",
+                 "hk_time": "2026-12-18 10:00:00", "et_date": "2026-12-18"},
+    )
+    out = hk.fear_greed_stats(
+        indices=[{"code": "HSI", "change_pct": 1.0}, {"code": "HSTECH", "change_pct": 2.0}],
+        breadth_data={"up_pct": 65.0, "avg_pct": 1.5},
+        volume={"avg_ratio": 1.0},
+        volatility={"vix": {"pct_1y": 10.0}},
+        index_ma=[{"symbol": "HSI", "dev20": 2.5}],
+        position={"pos_median": 50.0},
+    )
+    by_key = {i["key"]: i["score"] for i in out["indicators"]}
+    assert by_key["momentum"] == pytest.approx(75.0)
+    assert by_key["breadth"] == pytest.approx(75.0)
+    assert by_key["strength"] == pytest.approx(75.0)
+    assert by_key["volume"] == pytest.approx(50.0)
+    assert by_key["volatility"] == pytest.approx(90.0)
+    assert by_key["position"] == pytest.approx(50.0)
+    assert by_key["risk"] == pytest.approx(75.0)
+    assert out["score"] == pytest.approx((75 + 75 + 75 + 50 + 90 + 50 + 75) / 7, abs=0.1)
+    assert out["source"] == "hk_composite"
+    assert out["prev_close"] is None  # 冷启动第一天没有前值
+    saved = json.loads(tmp.read_text(encoding="utf-8"))
+    assert saved[-1]["date"] == "2026-12-18"
+    # 同日重复请求覆盖当天分数, 不追加
+    hk._cache.clear()
+    hk.fear_greed_stats(
+        indices=[{"code": "HSI", "change_pct": -1.0}, {"code": "HSTECH", "change_pct": -2.0}],
+        breadth_data={"up_pct": 30.0, "avg_pct": -1.5},
+        volume={"avg_ratio": 0.5},
+        volatility={"vix": {"pct_1y": 90.0}},
+        index_ma=[{"symbol": "HSI", "dev20": -2.5}],
+        position={"pos_median": 50.0},
+    )
+    saved = json.loads(tmp.read_text(encoding="utf-8"))
+    assert len(saved) == 1
+    assert saved[-1]["score"] < out["score"]
+
+
+def test_fear_greed_volume_dim_paces_intraday_ratio(monkeypatch):
+    monkeypatch.setattr(
+        hk,
+        "market_state",
+        lambda: {"state": "open", "label": "盘中", "hk_date": "2026-12-18",
+                 "hk_time": "2026-12-18 10:00:00", "et_date": "2026-12-18"},
+    )
+    out = hk.fear_greed_stats(volume={"avg_ratio": 0.25, "session_pct": 25.0})
+    by_key = {i["key"]: i["score"] for i in out["indicators"]}
+    # 0.25 / 0.25 = 1.0× → 量能维度 50 分, 而不是按 0.25× 算成 0 分
+    assert by_key["volume"] == pytest.approx(50.0)
+
+
+def test_fear_greed_missing_inputs_default_to_50(monkeypatch):
+    monkeypatch.setattr(
+        hk,
+        "market_state",
+        lambda: {"state": "open", "label": "盘中", "hk_date": "2026-12-18",
+                 "hk_time": "2026-12-18 10:00:00", "et_date": "2026-12-18"},
+    )
+    out = hk.fear_greed_stats()
+    assert out["score"] == pytest.approx(50.0)
+    assert out["rating"] == "neutral"
+    assert all(i["score"] == 50.0 for i in out["indicators"])
+
+
+# ===== 备用源 =====
+def test_sina_to_row_maps_fields():
+    row = hk._sina_to_row({
+        "symbol": "00700", "name": "腾讯控股", "lasttrade": "380.0", "prevclose": "375.0",
+        "open": "376.0", "high": "382.0", "low": "374.0", "volume": "1000",
+        "amount": "5e7", "pricechange": "5.0", "changepercent": "1.33", "market_value": "0",
+    })
+    assert row["f12"] == "00700"
+    assert row["f2"] == 380.0
+    assert row["f3"] == pytest.approx(1.33)
+    assert row["f6"] == pytest.approx(5e7)
+    assert row["f20"] is None      # market_value=0 视为缺失
+    assert row["f8"] is None and row["f10"] is None
+
+
+def test_sina_all_rows_paginates_until_empty(monkeypatch):
+    pages = {
+        1: [{"symbol": f"{i:05d}", "name": "X", "lasttrade": "10", "amount": "100"} for i in range(1, 4)],
+        2: [{"symbol": f"{i:05d}", "name": "X", "lasttrade": "10", "amount": "100"} for i in range(4, 6)],
+    }
+    monkeypatch.setattr(hk, "_sina_page", lambda pn: pages.get(pn, []))
+    monkeypatch.setattr(hk, "_tx_quote_batches", lambda codes: {
+        "00001": {"f8": 1.23, "f20": 5e10, "f21": 4e10},
+    })
+    monkeypatch.setattr(hk, "_ROWS_DISK_MIN", 3)
+    rows = hk._sina_all_rows()
+    assert len(rows) == 5
+    # 腾讯补全的字段覆盖新浪缺省, 未被补全的保持新浪原值
+    assert rows[0]["f8"] == 1.23
+    assert rows[0]["f20"] == 5e10
+    assert rows[0]["f21"] == 4e10
+    assert rows[1]["f8"] is None
+    assert rows[1]["f2"] == 10.0
+
+
+def test_all_market_rows_falls_back_to_sina_then_disk(monkeypatch):
+    monkeypatch.setattr(hk, "_em_all_rows", lambda: (_ for _ in ()).throw(hk.HkMarketError("boom")))
+    monkeypatch.setattr(hk, "_sina_all_rows", lambda: [_row("00001", 1.0)] * 3)
+    monkeypatch.setattr(hk, "_save_rows_disk", lambda rows: None)
+    rows = hk._all_market_rows()
+    assert len(rows) == 3
+    assert hk._cache_peek("all_rows_src") == "sina"
+
+    hk._cache.clear()
+    monkeypatch.setattr(hk, "_sina_all_rows", lambda: (_ for _ in ()).throw(hk.HkMarketError("sina down")))
+    monkeypatch.setattr(hk, "_load_rows_disk", lambda: [_row("00002", 2.0)] * 2)
+    rows = hk._all_market_rows()
+    assert rows[0]["f12"] == "00002"
+    assert hk._cache_peek("all_rows_src") == "snapshot"
+
+
+def test_em_cooldown_short_circuits(monkeypatch):
+    calls = {"n": 0}
+
+    def fail(url, params, timeout=12.0):
+        calls["n"] += 1
+        raise ConnectionResetError("reset")
+
+    monkeypatch.setattr(hk, "_http_json", fail)
+    for _ in range(3):
+        with pytest.raises(Exception):
+            hk._em_json("http://x", {}, attempts=1)
+    assert hk._em_available() is False
+    with pytest.raises(hk.HkMarketError, match="冷却"):
+        hk._em_json("http://x", {})
+    assert calls["n"] == 3

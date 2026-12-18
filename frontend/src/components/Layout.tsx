@@ -162,9 +162,24 @@ const US_SIDEBAR_SHORT_NAME: Record<string, string> = {
   IWM: '罗素2000',
 }
 
-/** 美股页侧栏底部的四大指数 —— 与 A 股那组同构, 但点位/涨跌幅来自 /api/us/overview,
- *  点击回到美股看盘页。罗素2000 是 IWM 代理, 只在 title 里标注, 避免侧栏文字拥挤。 */
-function UsSidebarIndexQuotes({ tiles }: { tiles: UsIndexTile[] | undefined }) {
+/** 港股指数的侧栏短名 —— 同样压到 4 字内, 避免「恒生科技」等被截断。 */
+const HK_SIDEBAR_SHORT_NAME: Record<string, string> = {
+  HSI: '恒指',
+  HSTECH: '恒生科技',
+  HSCEI: '国企指数',
+  HSCCI: '红筹指数',
+}
+
+type SidebarIndexTile = Pick<UsIndexTile, 'code' | 'name' | 'price' | 'change_pct' | 'proxy'>
+
+/** 美股/港股页侧栏底部的四大指数 —— 与 A 股那组同构, 点位/涨跌幅来自
+ *  /api/us/overview 或 /api/hk/overview, 点击回到对应看盘页。 */
+function MarketSidebarIndexQuotes({ tiles, to, label, shortNames }: {
+  tiles: SidebarIndexTile[] | undefined
+  to: string
+  label: string
+  shortNames: Record<string, string>
+}) {
   const rows = tiles ?? []
   if (rows.length === 0) {
     // 冷启动 overview 要 3s 左右: 先占住四行高度, 切市场时侧栏不跳。
@@ -181,15 +196,15 @@ function UsSidebarIndexQuotes({ tiles }: { tiles: UsIndexTile[] | undefined }) {
     )
   }
   return (
-    <div className="tsp-sidebar-indices" aria-label="美股指数" role="group">
+    <div className="tsp-sidebar-indices" aria-label={label} role="group">
       {rows.map(t => (
         <Link
           key={t.code}
-          to="/us"
+          to={to}
           className="tsp-sidebar-index"
           title={`${t.name} ${t.code}${t.proxy ? '（IWM 代理）' : ''}`}
         >
-          <span className="truncate text-secondary">{US_SIDEBAR_SHORT_NAME[t.code] ?? t.name}</span>
+          <span className="truncate text-secondary">{shortNames[t.code] ?? t.name}</span>
           <span className="truncate text-right font-mono text-[10px] tabular-nums text-foreground">{fmtIndexValue(t.price)}</span>
           <span className={cn('truncate text-right font-mono text-[10px] tabular-nums', indexPctClass(t.change_pct))}>{fmtIndexPct(t.change_pct)}</span>
         </Link>
@@ -426,6 +441,15 @@ export function Layout() {
     queryKey: QK.usOverview,
     queryFn: api.usOverview,
     enabled: market === 'us',
+    staleTime: 5000,
+    refetchInterval: 15000,
+    retry: 1,
+  })
+  // 港股页同理: 与 HkMarket 共用 QK.hkOverview, 非港股页禁用。
+  const hkOverview = useQuery({
+    queryKey: QK.hkOverview,
+    queryFn: api.hkOverview,
+    enabled: market === 'hk',
     staleTime: 5000,
     refetchInterval: 15000,
     retry: 1,
@@ -669,6 +693,13 @@ export function Layout() {
   const usMarketDotClass = usState === 'open'
     ? 'bg-bear'
     : usState === 'pre' || usState === 'post'
+      ? 'bg-warning/70'
+      : 'bg-muted'
+  // 港股盘面状态点: open 绿/红点同 A 股, 盘前与午间休市琥珀, 休市灰。
+  const hkState = hkOverview.data?.market.state
+  const hkMarketDotClass = hkState === 'open'
+    ? 'bg-bear'
+    : hkState === 'pre' || hkState === 'break'
       ? 'bg-warning/70'
       : 'bg-muted'
   const realtimeToggleTitle = isPaused
@@ -927,9 +958,9 @@ export function Layout() {
           )}
 
           <nav id="tsp-sidebar-navigation" aria-label="主导航" className="tsp-sidebar-nav">
-            {market === 'us' && !railMode && (
-              // 美股页保留 A 股工具入口 (自选/回测等与市场无关), 但先标归属:
-              // 不标的话, 切换器看着像把下面整条菜单也切到了美股。
+            {market !== 'cn' && !railMode && (
+              // 美股/港股页保留 A 股工具入口 (自选/回测等与市场无关), 但先标归属:
+              // 不标的话, 切换器看着像把下面整条菜单也切到了美股/港股。
               <p className="tsp-sidebar-group-title">A 股工具</p>
             )}
             {visibleLayout.items.map(node => {
@@ -960,8 +991,8 @@ export function Layout() {
           </nav>
 
           {railMode ? (
-            // 美股页的 rail 不显示实时行情开关 —— 它控的是 A 股轮询, 在这个页面无从判断
-            market === 'us' ? null : (
+            // 美股/港股页的 rail 不显示实时行情开关 —— 它控的是 A 股轮询, 在这个页面无从判断
+            market !== 'cn' ? null : (
             <div className="tsp-sidebar-rail-market">
               <button
                 type="button"
@@ -990,7 +1021,29 @@ export function Layout() {
                 </div>
                 <span className="tsp-sidebar-note shrink-0 text-[11px]">{usOverview.data?.market.label ?? '加载中'}</span>
               </div>
-              <UsSidebarIndexQuotes tiles={usOverview.data?.indices} />
+              <MarketSidebarIndexQuotes
+                tiles={usOverview.data?.indices}
+                to="/us"
+                label="美股指数"
+                shortNames={US_SIDEBAR_SHORT_NAME}
+              />
+            </section>
+          ) : market === 'hk' ? (
+            // 港股页同理: 底部换港股四大指数 (恒指/恒生科技/国企/红筹)。
+            <section className="tsp-sidebar-market" aria-label="港股行情">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${hkMarketDotClass}`} aria-hidden="true" />
+                  <span className="tsp-sidebar-market-title">港股行情</span>
+                </div>
+                <span className="tsp-sidebar-note shrink-0 text-[11px]">{hkOverview.data?.market.label ?? '加载中'}</span>
+              </div>
+              <MarketSidebarIndexQuotes
+                tiles={hkOverview.data?.indices}
+                to="/hk"
+                label="港股指数"
+                shortNames={HK_SIDEBAR_SHORT_NAME}
+              />
             </section>
           ) : (
             <section className="tsp-sidebar-market" aria-label="实时行情">

@@ -51,6 +51,16 @@ if not getattr(sys, "frozen", False):
     attach_rotating_log("backend.log", max_mb=10, backup_count=3)
 
 
+def _prewarm_hk_market() -> None:
+    """港股看盘预热: 全市场快照 (~1.5s) 与指数, 失败静默, 不影响 ready。"""
+    try:
+        from app.services import hk_market
+
+        hk_market.warm_up()
+    except Exception as exc:  # noqa: BLE001 - 预热是尽力而为
+        logger.debug("hk market prewarm skipped: %s", exc)
+
+
 def _prewarm_us_market() -> None:
     """美股看盘预热: 名单 (~7s) 与全市场批量报价 (~1.6s) 是首屏硬成本, 日K派生还要
     后台跑 25s。启动时先推一轮, 第一次打开 /us 就是热缓存; 失败静默, 不影响 ready。
@@ -68,6 +78,7 @@ async def _application_lifespan(app: FastAPI):
     import threading as _threading
 
     _threading.Thread(target=_prewarm_us_market, name="us-market-prewarm", daemon=True).start()
+    _threading.Thread(target=_prewarm_hk_market, name="hk-market-prewarm", daemon=True).start()
     async with run_application_lifespan(
         app,
         data_store_cls=DataStore,

@@ -22,6 +22,7 @@ const Dashboard = lazy(() => import('./pages/Dashboard').then(m => ({ default: m
 const AnalysisDetail = lazy(() => import('./pages/AnalysisDetail').then(m => ({ default: m.AnalysisDetail })))
 const Indices = lazy(() => import('./pages/Indices').then(m => ({ default: m.Indices })))
 const UsMarket = lazy(() => import('./pages/UsMarket'))
+const HkMarket = lazy(() => import('./pages/HkMarket'))
 const Branding = lazy(() => import('./pages/Branding').then(m => ({ default: m.Branding })))
 const Settings = lazy(() => import('./pages/Settings').then(m => ({ default: m.Settings })))
 const Dev = lazy(() => import('./pages/Dev').then(m => ({ default: m.Dev })))
@@ -44,6 +45,7 @@ const CORE_ROUTE_PATHS = new Set([
   '/data',
   '/indices',
   '/us',
+  '/hk',
   '/branding',
   '/settings',
   '/dev',
@@ -140,6 +142,7 @@ export const router = createBrowserRouter([
       { path: 'data', element: <Data /> },
       { path: 'indices', element: <Indices /> },
       { path: 'us', element: <UsMarket /> },
+      { path: 'hk', element: <HkMarket /> },
       { path: 'branding', element: <Branding /> },
       { path: 'settings', element: <Settings /> },
       // 隐藏路由：开发者工具（不暴露在菜单，仅供调试）

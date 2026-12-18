@@ -44,6 +44,7 @@ from app.api import (
     strategy_pool,
     task_registry,
     us,
+    hk,
     watchlist,
 )
 from app.api import auth as auth_api
@@ -82,6 +83,7 @@ CORE_ROUTERS = (
     stock_analysis.router,
     market_recap.router,
     us.router,
+    hk.router,
     # 数据管道、扩展数据与引擎任务
     pipeline.router,
     position_policies.router,
