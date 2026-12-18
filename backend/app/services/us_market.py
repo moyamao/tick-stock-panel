@@ -2661,22 +2661,62 @@ def ranking(kind: str) -> list[dict]:
     return out
 
 
+# 涨跌分布分桶: 与 A 股看板 market_overview_builder._pct_band_rows 完全同口径
+# (左闭右开, 0 归入 0~1%), 这样两个市场看板上的直方图能直接对照。
+_PCT_BANDS: tuple[tuple[str, float | None, float | None], ...] = (
+    ("<-5%", None, -5.0),
+    ("-5~-3%", -5.0, -3.0),
+    ("-3~-1%", -3.0, -1.0),
+    ("-1~0%", -1.0, 0.0),
+    ("0~1%", 0.0, 1.0),
+    ("1~3%", 1.0, 3.0),
+    ("3~5%", 3.0, 5.0),
+    (">5%", 5.0, None),
+)
+_STRONG_PCT = 3.0  # 强势/弱势阈值 (与 A 股 KPI 的「涨跌 ≥3%」一致)
+
+
+def _pct_band_rows(values: list[float]) -> list[dict]:
+    """把涨跌幅列表切成 8 档 (只统计家数占比, 供前端画涨跌分布直方图)。"""
+    total = len(values) or 1
+    out: list[dict] = []
+    for label, low, high in _PCT_BANDS:
+        if low is None:
+            count = sum(1 for v in values if v < high)
+        elif high is None:
+            count = sum(1 for v in values if v >= low)
+        else:
+            count = sum(1 for v in values if low <= v < high)
+        out.append({"label": label, "count": count, "pct": round(count / total * 100, 2)})
+    return out
+
+
 def compute_breadth() -> dict:
-    """涨跌家数。全市场行已在手时直接计数 —— 原来那套「按涨跌幅降序二分定位零轴」
+    """涨跌家数 + 涨跌分布。全市场行已在手时直接计数 —— 原来那套「按涨跌幅降序二分定位零轴」
     是东财分页时代的产物 (56 页不能全取, 只能二分省请求), 现在全量一次就位,
     二分反而多绕一圈且更容易在边界上算错。
+
+    除家数外一并给: 平均/中位涨跌幅、强势(≥3%)/弱势(≤−3%)家数、8 档分布 ——
+    与 A 股看板「涨跌分布 / 广度」卡同一套展示口径, 前端直接复用同一组件。
     """
     try:
         rows = _all_market_rows()
     except Exception as exc:  # noqa: BLE001
         raise UsMarketError(f"涨跌家数不可用: {exc}") from exc
     if not rows:
-        return {"total": 0, "up": 0, "down": 0, "flat": 0, "up_pct": None}
+        return {
+            "total": 0, "up": 0, "down": 0, "flat": 0, "up_pct": None,
+            "avg_pct": None, "median_pct": None,
+            "strong_up": 0, "strong_down": 0, "strong_threshold": _STRONG_PCT,
+            "distribution": [],
+        }
+    values: list[float] = []
     up = down = flat = 0
     for r in rows:
         v = _num(r.get("f3"))
         if v is None:
             continue
+        values.append(v)
         if v > 0:
             up += 1
         elif v < 0:
@@ -2690,6 +2730,13 @@ def compute_breadth() -> dict:
         "down": down,
         "flat": flat,
         "up_pct": round(up / total * 100.0, 2) if total else None,
+        # 单位是百分数 (与 f3 一致, 如 1.98 表示 +1.98%), 前端用 fmtIndexPct 显示
+        "avg_pct": round(sum(values) / len(values), 2) if values else None,
+        "median_pct": round(float(median(values)), 2) if values else None,
+        "strong_up": sum(1 for v in values if v >= _STRONG_PCT),
+        "strong_down": sum(1 for v in values if v <= -_STRONG_PCT),
+        "strong_threshold": _STRONG_PCT,
+        "distribution": _pct_band_rows(values),
     }
 
 

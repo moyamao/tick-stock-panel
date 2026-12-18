@@ -3062,6 +3062,16 @@ export interface UsBreadth {
   down: number
   flat: number
   up_pct: number | null
+  /** 平均涨跌幅, 百分数 (1.98 = +1.98%), 与 f3 同单位 */
+  avg_pct?: number | null
+  /** 中位涨跌幅, 百分数 */
+  median_pct?: number | null
+  /** 涨跌幅 ≥3% / ≤−3% 家数 (与 A 股 KPI 的强势/弱势同阈值) */
+  strong_up?: number
+  strong_down?: number
+  strong_threshold?: number
+  /** 8 档涨跌分布, 与 A 股看板 distribution 同一口径 (左闭右开, 0 归 0~1%) */
+  distribution?: { label: string; count: number; pct: number }[]
 }
 
 /**

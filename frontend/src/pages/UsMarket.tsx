@@ -1,13 +1,13 @@
 import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Loader2, RefreshCw } from 'lucide-react'
+import { BarChart3, Loader2, RefreshCw, Sparkles } from 'lucide-react'
 import { api, type UsBar, type UsIndexMa, type UsIndexTile, type UsOverview, type UsQuoteRow, type EmotionDimensionDetail, type EmotionTermDetail } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { PageHeader } from '@/components/PageHeader'
 import { LightweightDaily } from '@/components/charts/LightweightDaily'
 import { UsIntradayChart } from '@/components/charts/UsIntraday'
-import { EmotionRadar } from '@/components/dashboard/widgets'
-import { fmtIndexPct, fmtPrice, pctClass, scoreColor } from '@/components/dashboard/shared'
+import { BreadthBar, DistributionBars, EmotionRadar } from '@/components/dashboard/widgets'
+import { fmtIndexPct, fmtPrice, MiniMetric, pctClass, scoreColor, SectionTitle } from '@/components/dashboard/shared'
 import type { OHLC } from '@/lib/chart-types'
 
 type RankTab = 'gainers' | 'losers' | 'turnover' | 'volume'
@@ -29,7 +29,7 @@ const BLOCK_LABELS: Record<string, string> = {
   losers: '跌幅榜',
   turnover: '成交额榜',
   volume: '成交量榜',
-  sentiment: '市场情绪',
+  sentiment: '情绪雷达',
   volume_stats: '成交量对比',
   activity: '换手/量比',
   dispatch: '加权等权背离',
@@ -219,118 +219,82 @@ function computeSentiment(
 function SentimentCard({ sentiment }: { sentiment: ReturnType<typeof computeSentiment> }) {
   if (!sentiment) {
     return (
-      <section className="flex items-center justify-center rounded-lg border border-border bg-surface px-4 py-6 text-xs text-muted">
+      <section className="flex items-center justify-center rounded-card border border-border bg-surface/80 px-4 py-6 text-xs text-muted">
         情绪雷达待算：广度与榜单数据到位后自动出现
       </section>
     )
   }
   const color = scoreColor(sentiment.score)
   return (
-    <section className="flex flex-col rounded-lg border border-border bg-surface px-2.5 py-1.5 h-full">
-      <div className="flex items-baseline justify-between">
-        <span className="text-[11px] text-muted">市场情绪</span>
-        <span className="flex items-baseline gap-1.5">
-          <span className="font-mono text-[10px] text-muted">{sentiment.radar.length} 维</span>
-          <span className="rounded-full px-1.5 py-0.5 text-[10px] font-medium" style={{ color, backgroundColor: `${color}1a` }}>
-            {sentiment.label}
-          </span>
-        </span>
-      </div>
-      <div className="mt-0.5 flex flex-1 items-center justify-center">
-        {/* 复用 A 股雷达组件: 只吃 radar/score/detail, 换成美股六维即可。
-            六边形跟着卡宽走即可, 不放大 —— 雷达的图形只占 viewBox 的 65%
-            (maxR 78 / 240), 放大容器只是让四周空白变多, 不会让图形变清晰。
-            六维分值单独用 3 列 × 2 行小格列在下面, 比塞进条形列表更省高度。
-            w-full 包裹是必需的: 组件根节点宽度是 auto, 直接当 flex item 会让 svg 的
-            w-full 失去参照而塌缩。
-            高度 150 是本行四卡里最矮的那张(涨跌统计/换手/成交量自然高约 190),
-            再矮行高就被其余三卡反超, 白让出空间; 顶点文字由组件按高度自动放大, 不会看不清。 */}
+    <section
+      className="flex h-full flex-col overflow-hidden rounded-card border border-border bg-surface/80 p-1.5"
+      style={{ borderColor: `${color}40` }}
+    >
+      {/* 与 A 股看板同款结构: 标题行 (情绪评分 + 悬停提示) + 大雷达 (分数在中心),
+          不再把六维分数摊成底部小格 —— 悬停顶点即可看每维构成, 和 A 股操作一致。 */}
+      <SectionTitle
+        icon={Sparkles}
+        title="情绪雷达"
+        hint={`情绪评分 ${sentiment.score} · ${sentiment.label} · 悬停顶点看构成`}
+      />
+      <div className="flex flex-1 items-center justify-center">
+        {/* w-full 包裹: 组件根节点宽度是 auto, 直接当 flex item 会让 svg 的 w-full 失去参照而塌缩 */}
         <div className="w-full">
           <EmotionRadar
             radar={sentiment.radar}
             score={sentiment.score}
             detail={sentiment.dimensions}
-            height={150}
           />
         </div>
-      </div>
-      <div className="mt-0.5 grid grid-cols-3 gap-1">
-        {sentiment.dimensions.map(d => (
-          <div
-            key={d.key}
-            className="flex items-baseline justify-between rounded bg-elevated/40 px-1.5 py-0.5 text-[9px]"
-            title={`${d.label} ${d.terms.map(t => `${t.value_text} → ${t.score}`).join(' · ')}`}
-          >
-            <span className="truncate text-muted">{d.label}</span>
-            <span className="ml-1 shrink-0 font-mono font-semibold" style={{ color: scoreColor(d.value) }}>{d.value}</span>
-          </div>
-        ))}
       </div>
     </section>
   )
 }
 
-function BreadthCard({ breadth, activity }: {
-  breadth: UsOverview['breadth'] | undefined
-  activity: UsOverview['activity']
-}) {
+function BreadthCard({ breadth }: { breadth: UsOverview['breadth'] | undefined }) {
   if (!breadth) {
     return (
-      <section className="flex items-center justify-center gap-1.5 rounded-lg border border-border bg-surface px-4 py-6 text-xs text-muted">
+      <section className="flex items-center justify-center gap-1.5 rounded-card border border-border bg-surface/80 px-4 py-6 text-xs text-muted">
         <Loader2 className="h-3 w-3 animate-spin" />
         涨跌家数首次计算需要约 10 次分页请求，稍后自动出现
       </section>
     )
   }
-  const total = breadth.total || 1
-  const upW = (breadth.up / total) * 100
-  const flatW = (breadth.flat / total) * 100
-  const downW = (breadth.down / total) * 100
   const ratio = breadth.down > 0 ? breadth.up / breadth.down : null
-  const today = activity?.today
+  const dist = breadth.distribution ?? []
+  const strongThreshold = breadth.strong_threshold ?? 3
   return (
-    <section className="flex flex-col rounded-lg border border-border bg-surface px-2.5 py-1.5 h-full">
-      <div className="flex items-baseline justify-between">
-        <span className="text-[11px] text-muted">涨跌统计</span>
-        <span className="font-mono text-[10px] text-muted">样本 {breadth.total} 只</span>
+    <section className="flex h-full flex-col overflow-hidden rounded-card border border-border bg-surface/80 p-1.5">
+      {/* 与 A 股看板「涨跌分布 / 广度」同一套组件和层级:
+          8 档直方图 → 左跌右涨宽度条 → 平均/中位涨跌; 下面是占比/涨跌比/强弱势补充。 */}
+      <SectionTitle icon={BarChart3} title="涨跌分布 / 广度" hint={`${breadth.total}只`} />
+      {dist.length > 0 && <DistributionBars rows={dist} />}
+      <div className="mt-2">
+        <BreadthBar data={breadth} />
       </div>
-      {/* 与行内另外两卡等高后会有余量: 主体 flex-1 + justify-between, 间隙摊到各块之间 */}
-      <div className="mt-1 flex flex-1 flex-col justify-between">
-      {/* 与 A 股看板同向: 左跌(绿) 右涨(红) */}
-      <div className="flex h-2 overflow-hidden rounded-full bg-elevated">
-        <div className="bg-bear/85" style={{ width: `${downW}%` }} />
-        <div className="bg-muted/45" style={{ width: `${flatW}%` }} />
-        <div className="bg-bull/85" style={{ width: `${upW}%` }} />
+      <div className="mt-2 grid grid-cols-2 gap-1.5">
+        <MiniMetric label="平均涨跌" value={fmtIndexPct(breadth.avg_pct)} cls={pctClass(breadth.avg_pct)} />
+        <MiniMetric label="中位涨跌" value={fmtIndexPct(breadth.median_pct)} cls={pctClass(breadth.median_pct)} />
       </div>
-      <div className="grid grid-cols-3 gap-1 text-[11px]">
-        <div className="rounded bg-bear/8 px-1.5 py-0.5 text-bear">跌 <span className="font-mono font-semibold">{breadth.down}</span></div>
-        <div className="rounded bg-elevated/70 px-1.5 py-0.5 text-muted">平 <span className="font-mono">{breadth.flat}</span></div>
-        <div className="rounded bg-bull/8 px-1.5 py-0.5 text-bull">涨 <span className="font-mono font-semibold">{breadth.up}</span></div>
-      </div>
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-0.5 text-[11px]">
-        <span className="text-secondary">
-          上涨占比 <span className="font-mono font-semibold text-primary">{breadth.up_pct?.toFixed(2)}%</span>
+      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-secondary">
+        <span>
+          上涨占比 <span className="font-mono font-semibold text-primary">{breadth.up_pct == null ? '—' : `${breadth.up_pct.toFixed(1)}%`}</span>
         </span>
-        <span className="text-secondary">
+        <span>
           涨跌比 <span className="font-mono font-semibold text-primary">{ratio == null ? '—' : `${ratio.toFixed(2)} : 1`}</span>
         </span>
+        {breadth.strong_up != null && breadth.strong_down != null && (
+          <span title={`涨跌幅 ≥${strongThreshold}% / ≤−${strongThreshold}% 的个股家数`}>
+            强势/弱势{' '}
+            <span className="font-mono font-semibold">
+              <span className="text-bull">{breadth.strong_up}</span>
+              <span className="text-muted">/</span>
+              <span className="text-bear">{breadth.strong_down}</span>
+            </span>
+          </span>
+        )}
       </div>
-      {/* 家数只说明「多少只涨」, 不知道涨多少。补一层幅度: 中位涨跌幅看典型个股,
-          ±5% 家数看异动厚度 —— 三个数一起才能区分「普涨」与「多数微涨、少数暴涨」。 */}
-      <div className="grid grid-cols-3 gap-1 text-center">
-        {[
-          { k: '中位涨跌幅', v: today?.median == null ? '—' : `${today.median > 0 ? '+' : ''}${today.median.toFixed(2)}%`, cls: pctClass(today?.median ?? null) },
-          { k: `涨 ≥${today?.threshold ?? 5}%`, v: today ? `${today.up5_count} 只` : '—', cls: 'text-bull' },
-          { k: `跌 ≤−${today?.threshold ?? 5}%`, v: today ? `${today.down5_count} 只` : '—', cls: 'text-bear' },
-        ].map(x => (
-          <div key={x.k} className="rounded bg-elevated/40 px-1 py-0.5">
-            <div className="text-[9px] text-muted">{x.k}</div>
-            <div className={`font-mono text-[11px] font-semibold ${x.cls}`}>{x.v}</div>
-          </div>
-        ))}
-      </div>
-      </div>
-      <p className="mt-auto pt-1 text-[9.5px] leading-tight text-muted">
+      <p className="mt-auto pt-1.5 text-[9.5px] leading-tight text-muted">
         东财全部普通股（不含权证/ETF），后台每 90s 重算
       </p>
     </section>
@@ -1225,20 +1189,22 @@ export default function UsMarket() {
       <div className="space-y-1 p-1.5">
         <IndexCards tiles={data?.indices ?? []} />
 
-        {/* 当日实时数据优先: 涨跌统计 / 市场情绪 / 换手量比 / 成交量对比 —— 这四项
-            全部随盘中数据变化, 放最显眼的一行。情绪放中间是因为它由这三项合成,
-            左右两侧是它的输入、右侧是量能, 一眼能对照。 */}
-        <div className="grid gap-1 sm:grid-cols-2 xl:grid-cols-12">
-          <div className="h-full xl:col-span-3">
-            <BreadthCard breadth={breadth} activity={data?.activity} />
+        {/* 当日实时数据优先: 涨跌分布 / 情绪雷达 / 换手量比 / 成交量对比 —— 这四项
+            全部随盘中数据变化, 放最显眼的一行。前两张与 A 股看板同款组件同款结构
+            (直方图 + 宽度条 + 均/中位, 大雷达 + 中心评分), 便于两个市场对读。 */}
+        {/* 2xl 以下按 2×2 排: 涨跌分布直方图 8 档和雷达要 ~450px 宽才读得清
+            (3/12 的 280px 卡里档位标签会互相压住), 到 2xl 宽屏再回到一行四卡。 */}
+        <div className="grid gap-1 sm:grid-cols-2 2xl:grid-cols-12">
+          <div className="h-full 2xl:col-span-3">
+            <BreadthCard breadth={breadth} />
           </div>
-          <div className="h-full xl:col-span-3">
+          <div className="h-full 2xl:col-span-3">
             <SentimentCard sentiment={sentiment} />
           </div>
-          <div className="h-full xl:col-span-3">
+          <div className="h-full 2xl:col-span-3">
             <ActivityCard activity={data?.activity} />
           </div>
-          <div className="h-full xl:col-span-3">
+          <div className="h-full 2xl:col-span-3">
             <VolumeCard stats={data?.volume_stats} compact />
           </div>
         </div>

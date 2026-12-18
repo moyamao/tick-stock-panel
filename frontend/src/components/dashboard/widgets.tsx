@@ -54,7 +54,8 @@ export function IndexTicker({ item }: { item: OverviewMarket['indices'][number] 
 }
 
 // ===== 涨跌广度 =====
-export function BreadthBar({ data }: { data: OverviewMarket['breadth'] }) {
+// 只依赖家数四元组, A 股看板与美股看板共用 (两者的 breadth 结构不同但都有这四个字段)
+export function BreadthBar({ data }: { data: { total: number; up: number; down: number; flat: number } }) {
   const denom = Math.max(data.total, 1)
   const upW = data.up / denom * 100
   const downW = data.down / denom * 100
@@ -106,7 +107,7 @@ export function EmotionRadar({ radar, score, detail, height = 224 }: {
   radar: OverviewMarket['radar']
   score: number
   detail?: EmotionDimensionDetail[]
-  /** 图形高度(px): A 股看板用默认 224, 美股情绪卡按卡片密度传更小的值。
+  /** 图形高度(px): 默认 224 与 A 股看板一致; 紧凑卡片可传更小的值。
    *  用数值而非 tailwind 类名 —— 动态拼接的类名 JIT 扫不到, 会静默失效。 */
   height?: number
 }) {

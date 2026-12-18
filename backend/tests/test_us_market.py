@@ -137,6 +137,38 @@ def test_breadth_handles_all_up_and_all_down(monkeypatch):
     assert (out["up"], out["flat"], out["down"]) == (0, 0, 240)
 
 
+def test_breadth_distribution_matches_ashare_bands(monkeypatch):
+    """涨跌分布 8 档与 A 股看板同口径 (左闭右开, 0 归 0~1%), 并给出平均/中位与 ±3% 强势家数。"""
+    rows = [
+        _mkt("A", 6.0), _mkt("B", 4.0), _mkt("C", 2.0), _mkt("D", 0.5),
+        _mkt("E", 0.0), _mkt("F", -0.5), _mkt("G", -2.0), _mkt("H", -4.0), _mkt("I", -6.0),
+    ]
+    monkeypatch.setattr(um, "_all_market_rows", lambda: rows)
+    out = um.compute_breadth()
+    dist = {r["label"]: r["count"] for r in out["distribution"]}
+    assert dist == {
+        "<-5%": 1, "-5~-3%": 1, "-3~-1%": 1, "-1~0%": 1,
+        "0~1%": 2, "1~3%": 1, "3~5%": 1, ">5%": 1,
+    }
+    assert sum(r["count"] for r in out["distribution"]) == out["total"] == 9
+    assert out["median_pct"] == pytest.approx(0.0)
+    assert out["avg_pct"] == pytest.approx(0.0, abs=0.01)
+    assert out["strong_up"] == 2
+    assert out["strong_down"] == 2
+    assert out["strong_threshold"] == 3.0
+
+
+def test_breadth_distribution_half_open_boundaries(monkeypatch):
+    """边界值归属: 5.0 → >5%, 3.0 → 3~5%, -1.0 → -1~0%, -3.0 → -3~-1%, -5.0 → -5~-3%。"""
+    rows = [_mkt("A", 5.0), _mkt("B", 3.0), _mkt("C", 1.0), _mkt("D", -1.0), _mkt("E", -3.0), _mkt("F", -5.0)]
+    monkeypatch.setattr(um, "_all_market_rows", lambda: rows)
+    dist = {r["label"]: r["count"] for r in um.compute_breadth()["distribution"]}
+    assert dist == {
+        "<-5%": 0, "-5~-3%": 1, "-3~-1%": 1, "-1~0%": 1,
+        "0~1%": 0, "1~3%": 1, "3~5%": 1, ">5%": 1,
+    }
+
+
 @pytest.mark.parametrize(
     ("hour", "minute", "weekday", "expected"),
     [
