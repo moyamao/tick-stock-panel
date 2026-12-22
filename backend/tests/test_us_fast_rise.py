@@ -191,6 +191,16 @@ def test_fetch_quotes_maps_tencent_fields(monkeypatch):
     assert rows[0]["amount"] == 3.2e9
 
 
+def test_fetch_quotes_tolerates_placeholder_market_cap(monkeypatch):
+    """f20 为非数值占位符时按未知市值 (0) 放行, 不丢这只票。"""
+    monkeypatch.setattr(fr.us_market, "_tx_all_rows", lambda: [
+        {"f12": "NVDA", "f14": "英伟达", "f2": 140.5, "f3": 2.1, "f6": 3.2e9, "f20": "-"},
+    ])
+    rows = fr._fetch_quotes()
+    assert len(rows) == 1
+    assert rows[0]["mkt_cap"] == 0.0
+
+
 def test_turnover_top_n_gate_filters_low_ranked_movers(state_path, monkeypatch):
     """当日累计成交额必须进全市场 Top N: 成交额过 500 万但排名不够的票不推。"""
     monkeypatch.setattr(fr, "TOP_TURNOVER_N", 3)

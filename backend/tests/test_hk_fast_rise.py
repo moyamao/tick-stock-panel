@@ -200,6 +200,22 @@ def test_fetch_quotes_maps_tencent_fields(monkeypatch):
     assert rows[0]["amount"] == 2.2e9
 
 
+def test_fetch_quotes_tolerates_placeholder_market_cap(monkeypatch):
+    """东财停牌/无报价行的 f20 是 "-": 不能让整轮轮询抛 ValueError。"""
+    monkeypatch.setattr(fr.hk_market, "_all_market_rows", lambda: [
+        {"f12": "00700", "f20": 4.0e12},
+        {"f12": "09997", "f20": "-"},
+    ])
+    monkeypatch.setattr(fr.hk_market, "realtime_quote_map", lambda codes: {
+        "00700": {"f2": 340.8, "f3": -0.35, "f6": 2.2e9, "f14": "腾讯控股"},
+        "09997": {"f2": 5.0, "f3": 1.0, "f6": 1.0, "f14": "康基医疗"},
+    })
+    rows = fr._fetch_quotes()
+    by_sym = {r["symbol"]: r for r in rows}
+    assert by_sym["00700"]["mkt_cap"] == 4.0e12
+    assert by_sym["09997"]["mkt_cap"] == 0.0  # 未知市值, evaluate 里按放行处理
+
+
 def test_turnover_top_n_gate_filters_low_ranked_movers(state_path, monkeypatch):
     """当日累计成交额必须进全市场 Top N: 成交额过 2000 万但排名不够的票不推。"""
     monkeypatch.setattr(fr, "TOP_TURNOVER_N", 3)

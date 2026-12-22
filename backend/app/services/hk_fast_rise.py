@@ -1,13 +1,14 @@
 """港股「速涨」监控：最近 1 分钟内快速拉升的个股（全市场口径）。
 
 与 A 股速涨 (services/fast_rise.py) 同源的部分:
-- 1 分钟窗口涨幅 = 现价 / 60 秒前价格 - 1，10 秒桶价格缓冲（轮询 8 秒，
+- 1 分钟窗口涨幅 = 现价 / 60 秒前价格 - 1，10 秒桶价格缓冲（轮询 3 秒，
   边界误差 ≤10 秒）；窗口起点历史至少覆盖 42 秒才出信号；
 - 单只票 1 分钟涨幅 >= 2%，当日涨跌幅 > -6%（崩盘票的技术性反抽不做），
   只在连续竞价时段评估：09:31-12:00 / 13:00-16:00（只跳过 09:30-09:31 开盘第 1
   分钟，从开盘第 2 分钟起算；午间休市清空缓冲，避免拿上午收盘价当基准）；
 - 同一只票 1 分钟内不重推；再次拉升要「比上次再高 1 个点」才提前补一条，
-  否则 3 分钟提醒一次；单票全天 5 次、全天 40 条、任意 30 分钟 15 条上限
+  否则 3 分钟提醒一次；单票全天 5 次、全天 80 条、任意 30 分钟 15 条上限
+  （2026-12-21 午后：全天上限 40 → 80，上午 40 条配额用尽后下午继续监控）
 （开盘 5 分钟内—09:31-09:36 / 13:00-13:05—的推送不占 30 分钟滚动配额）。
 
 港股本地化改动:
@@ -61,13 +62,13 @@ REFRESH_SECONDS = 60
 REPUSH_INTERVAL = 180
 REPUSH_DELTA = 0.01
 MAX_PUSH_PER_SYMBOL = 5
-MAX_PUSH_PER_DAY = 40
+MAX_PUSH_PER_DAY = 80
 MAX_PUSH_PER_30MIN = 15
 OPEN_EXEMPT_SECONDS = 300        # 开盘(每段交易时段开始)后前 5 分钟不占 30 分钟滚动配额
 TOP_N = 2
 BUFFER_MINUTES = 10
 SESSIONS = ((dtime(9, 31), dtime(12, 0)), (dtime(13, 0), dtime(16, 0)))
-POLL_SECONDS = 8.0
+POLL_SECONDS = 3.0  # 轮询 3s（2026-12-21 由 8s 下调，压缩信号发现延迟）
 
 _STATE_REL = "hk_cache/fast_rise_state.json"
 _MAX_EVENTS = 60
@@ -92,7 +93,7 @@ def in_open_exempt(now: datetime) -> bool:
     """是否为某段交易时段开盘后的前 5 分钟 (09:31-09:36 / 13:00-13:05)。
 
     开盘 5 分钟内成交的速涨信号不计入 30 分钟滚动配额 (`state["times"]`),
-    否则开盘一波就会把配额吃光、后面整段静默; 全天 40 条与单票 5 次上限仍生效。
+    否则开盘一波就会把配额吃光、后面整段静默; 全天 80 条与单票 5 次上限仍生效。
     """
     t = now.time()
     for start, end in SESSIONS:
@@ -409,10 +410,16 @@ def _fetch_quotes() -> list[dict]:
     (腾讯 qt.gtimg.cn 的港股报价实测滞后 ~15 分钟, 只能作兜底)。"""
     rows = hk_market._all_market_rows()
     # 总市值取自全市场快照的 f20 (东财/腾讯, 单位港元), 新浪实时报价没有市值字段
-    caps = {
-        str(r.get("f12") or "").strip(): float(r.get("f20") or 0.0)
-        for r in rows if r.get("f12")
-    }
+    caps: dict[str, float] = {}
+    for r in rows:
+        sym = str(r.get("f12") or "").strip()
+        if not sym:
+            continue
+        # 停牌/无报价行东财返回 "-" 之类非数值, 不能让整个快照转换崩掉整轮轮询
+        try:
+            caps[sym] = float(r.get("f20") or 0.0)
+        except (TypeError, ValueError):
+            caps[sym] = 0.0
     codes = list(caps.keys())
     if not codes:
         return []

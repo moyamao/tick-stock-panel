@@ -415,13 +415,17 @@ def _fetch_quotes() -> list[dict]:
         if not sym:
             continue
         try:
+            try:
+                mkt_cap = float(r.get("f20") or 0.0)
+            except (TypeError, ValueError):
+                mkt_cap = 0.0  # 缺字段/占位符 "-" 按未知市值放行, 不丢这只票
             out.append({
                 "symbol": sym,
                 "name": str(r.get("f14") or sym),
                 "price": float(price),
                 "change_pct": float(pct),
                 "amount": float(r.get("f6") or 0.0),
-                "mkt_cap": float(r.get("f20") or 0.0),  # 总市值 = 现价 × 总股本 (美元)
+                "mkt_cap": mkt_cap,  # 总市值 = 现价 × 总股本 (美元)
             })
         except (TypeError, ValueError):
             continue
