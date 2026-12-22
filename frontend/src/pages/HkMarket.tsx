@@ -1502,7 +1502,7 @@ export default function HkMarket() {
                     日K加载失败：{(kline.error as Error).message}
                   </div>
                 ) : bars.length ? (
-                  <LightweightDaily data={bars} height={470} showMA showInfoBar symbol={symbol} />
+                  <LightweightDaily data={bars} height={470} showMA showInfoBar activeIndicators={['vol']} symbol={symbol} />
                 ) : (
                   <div className="flex h-[470px] items-center justify-center text-xs text-muted">
                     {kline.isLoading ? '加载中…' : '暂无日K'}
