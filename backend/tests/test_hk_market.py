@@ -281,6 +281,40 @@ def test_dispatch_equal_weight_excludes_small_caps(monkeypatch):
     assert d["weighted_pct"] == pytest.approx((10.0 * 2e10 - 10.0 * 5e9) / 2.5e10)
 
 
+def test_strip_rmb_counters_dedupes_dual_counter(monkeypatch):
+    """双柜台 (0xxxx 港币柜台 + 8xxxx 人民币柜台) 只保留港币柜台, 避免同公司被算两次。"""
+    rows = [
+        _row("00700", 5.0, cap=3.3e12, amount=1e10),
+        _row("80700", 5.5, cap=2.8e12, amount=1e7),
+        _row("09988", 4.0, cap=1.7e12, amount=3e9),
+        _row("89988", 4.0, cap=1.4e12, amount=1e6),
+        _row("80016", 0.0, cap=1e11, amount=0.0),
+    ]
+    kept = hk._strip_rmb_counters(rows)
+    assert [r["f12"] for r in kept] == ["00700", "09988"]
+
+    monkeypatch.setattr(hk, "_em_all_rows", lambda: rows)
+    monkeypatch.setattr(hk, "_save_rows_disk", lambda r: None)
+    hk._cache.clear()
+    assert [r["f12"] for r in hk._all_market_rows()] == ["00700", "09988"]
+    hk._cache.clear()
+
+
+def test_dispatch_contribution_has_no_dual_counter_duplicate(monkeypatch):
+    rows = [
+        _row("00700", 5.0, cap=3.3e12, amount=1e10),
+        _row("80700", 5.5, cap=2.8e12, amount=1e7),
+    ]
+    monkeypatch.setattr(hk, "_em_all_rows", lambda: rows)
+    monkeypatch.setattr(hk, "_save_rows_disk", lambda r: None)
+    hk._cache.clear()
+    d = hk.dispatch_stats()
+    assert d["weighted_pct"] == pytest.approx(5.0)
+    assert [x["symbol"] for x in d["top"]] == ["00700"]
+    assert d["top10_contrib"] == pytest.approx(5.0)
+    hk._cache.clear()
+
+
 # ===== 情绪取样 =====
 def test_sentiment_sample_drops_small_cap_and_illiquid(monkeypatch):
     rows = [

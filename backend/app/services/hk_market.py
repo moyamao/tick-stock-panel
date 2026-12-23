@@ -697,6 +697,9 @@ def _em_all_rows() -> list[dict]:
                 rows.extend(chunk)
     if not rows:
         raise HkMarketError("东财港股列表为空")
+    # 分页容错：部分页失败会静默返回空列表，整轮行数远小于 total 时判为残缺（交给上层回退新浪备用源）
+    if total and len(rows) < int(total * 0.9):
+        raise HkMarketError(f"东财港股分页不完整: {len(rows)}/{total}")
     return rows
 
 
@@ -799,7 +802,7 @@ def _tx_quote_batches(codes: list[str]) -> dict[str, dict]:
 def realtime_quote_map(codes: list[str]) -> dict[str, dict]:
     """全市场实时报价 (新浪 rt_hk 主源, 腾讯批量兜底), 返回东财 f 字段形状。
 
-    给速涨监控这类每 8 秒扫全市场的场景用: 腾讯批量报价滞后 ~15 分钟, 不能拿来做
+    给速涨监控这类每 3 秒扫全市场的场景用: 腾讯批量报价滞后 ~15 分钟, 不能拿来做
     1 分钟急拉判定; 新浪 80 只/批 8 并发, 2900 只 ~0.8s, 够一个采样周期。
     """
     wanted = list(dict.fromkeys(c for c in (_norm_symbol(s) for s in codes) if c))
@@ -898,6 +901,18 @@ def _save_rows_disk(rows: list[dict]) -> None:
     try:
         if not path.parent.exists():
             path.parent.mkdir(parents=True, exist_ok=True)
+        # 防缩水覆写：新快照明显小于磁盘已有快照（部分页失败）时不覆盖，保留上一份完整快照
+        try:
+            prev = json.loads(path.read_text(encoding="utf-8"))
+            prev_rows = prev.get("rows") if isinstance(prev, dict) else None
+            if isinstance(prev_rows, list) and len(prev_rows) > 0 and len(rows) < int(len(prev_rows) * 0.9):
+                logger.warning(
+                    "hk_market: 全市场快照缩水（%s → %s 只），不覆盖磁盘快照",
+                    len(prev_rows), len(rows),
+                )
+                return
+        except (OSError, ValueError, TypeError):
+            pass
         tmp = path.with_suffix(".tmp")
         tmp.write_text(
             json.dumps({"ts": time.time(), "rows": rows}, ensure_ascii=False),
@@ -906,6 +921,24 @@ def _save_rows_disk(rows: list[dict]) -> None:
         tmp.replace(path)
     except OSError as exc:
         logger.warning("hk_market: 全市场快照写入失败: %s", exc)
+
+
+def _is_rmb_counter(code: str) -> bool:
+    """港股人民币柜台 (8xxxx): 与港币柜台 (0xxxx) 是同一家公司, 只是计价币种不同。"""
+    return len(code) == 5 and code.startswith("8")
+
+
+def _strip_rmb_counters(rows: list[dict]) -> list[dict]:
+    """剔除人民币柜台, 避免同一家公司被统计两次。
+
+    东财全市场列表把双柜台证券的港币柜台 (00700 腾讯控股) 与人民币柜台
+    (80700 腾讯控股－Ｒ) 列为两条独立记录, 且 f20 都给的是整家公司总市值
+    (人民币柜台按汇率折成人民币, 约为港币柜台的 0.86 倍), 成交额又只在
+    港币柜台集中。若不剔除, 加权指数/正负贡献 Top 会被同一家公司重复计入
+    (腾讯权重多算约 0.86 倍), 家数/等权/中位也会把同一家公司数成两只。
+    只保留港币柜台, 与恒指等官方指数的成分口径一致。
+    """
+    return [r for r in rows if not _is_rmb_counter(str(r.get("f12") or "").strip())]
 
 
 def _all_market_rows() -> list[dict]:
@@ -927,13 +960,14 @@ def _all_market_rows() -> list[dict]:
                 stale = _cache_peek("all_rows")
                 if stale:
                     logger.warning("hk_market: 沿用内存快照 (%s 只)", len(stale))
-                    return stale
+                    return _strip_rmb_counters(stale)
                 disk = _load_rows_disk()
                 if disk:
                     logger.warning("hk_market: 沿用磁盘快照 (%s 只)", len(disk))
                     _cache_put("all_rows_src", "snapshot")
-                    return disk
+                    return _strip_rmb_counters(disk)
                 raise HkMarketError(f"全市场列表不可用: 东财 {exc}; 新浪 {exc2}") from exc2
+        rows = _strip_rmb_counters(rows)
         _cache_put("all_rows_src", src)
         _cache_put("all_rows", rows)
         if src == "eastmoney":
