@@ -405,7 +405,7 @@ class UsFastRiseMonitor:
 def _fetch_quotes() -> list[dict]:
     """全市场美股报价: 直接走 us_market 腾讯全市场批量扫描 (120 只/批 × 6 并发,
     约 6,200 只 ~2 秒), 与美股看盘的 tick / 全市场扫描同一数据源。"""
-    rows = us_market._tx_all_rows()
+    rows = us_market._strip_dual_class(us_market._tx_all_rows())
     out: list[dict] = []
     for r in rows:
         price, pct = r.get("f2"), r.get("f3")

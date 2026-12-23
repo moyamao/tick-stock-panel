@@ -26,12 +26,13 @@ import logging
 import re
 import socket
 import threading
-import xml.etree.ElementTree as ET
-import zipfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
 from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime
 from statistics import median
@@ -1487,6 +1488,74 @@ def _tx_all_rows() -> list[dict]:
 _scan_lock = threading.Lock()
 
 
+_DUAL_CLASS_WORD_RE = re.compile(r"[\s\-]+(?:class|series|pfd|preferred)\s*[a-z0-9]+$", re.I)
+_DUAL_CLASS_LETTER_RE = re.compile(r"(?:[\s\-]+[A-Z](?:股)?|(?<=[\u4e00-\u9fff])[A-Z])$")
+# 同一公司不同股份类别的总市值按各类别自己的价格算 (价格通常差 0~2 倍),
+# 只有市值接近才认作同一家公司的多个类别, 防止仅中文译名相同 (如三家「联合银行」) 被误合并
+_DUAL_CLASS_CAP_RATIO = 2.5
+
+
+def _company_base_name(name: str) -> str:
+    """公司名去掉股份类别后缀: 谷歌-A / 谷歌-C、福克斯公司-A、新闻集团 Class A、伯克希尔B …"""
+    text = unicodedata.normalize("NFKC", str(name or "")).strip()
+    prev = None
+    while text and prev != text:
+        prev = text
+        text = _DUAL_CLASS_WORD_RE.sub("", text)
+        text = _DUAL_CLASS_LETTER_RE.sub("", text).strip()
+    return text.upper()
+
+
+def _row_float(value: Any) -> float:
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _strip_dual_class(rows: list[dict]) -> list[dict]:
+    """同一家公司只保留主代码一条记录, 避免多股份类别在统计里被重复计入。
+
+    美股不少公司有多个股份类别代码 (GOOGL/GOOG、FOXA/FOX、NWSA/NWS、UAA/UA、
+    LBTYA/B/K、FWONA/K、BRK.A/B …), 腾讯报价给每条记录的 f20 都是「总股本 × 该类别价格」
+    ≈ 整家公司市值, 两条都算等于把这家公司算了两遍 (Alphabet 权重翻倍, 贡献度虚增)。
+    另外腾讯批量报价按代码前缀匹配, 会顺带返回同公司的另一只 (查 HEI 同时回 HEI 与
+    HEI.A, 且都挂在 f12=HEI 下), 所以先按代码去重。
+
+    规则:
+    1. 同一 f12 多条 → 只留当日成交额 (f6) 最大的一条;
+    2. 公司名去类别后缀后相同、且市值在 2.5 倍以内 → 认作同一家公司, 只留成交额最大的
+       主代码 (GOOGL 留、GOOG 去; FOXA 留、FOX 去); 市值差很远的同名公司不合并。
+    """
+    by_symbol: dict[str, dict] = {}
+    for r in rows:
+        sym = str(r.get("f12") or "").strip().upper()
+        if not sym:
+            continue
+        prev = by_symbol.get(sym)
+        if prev is None or _row_float(r.get("f6")) > _row_float(prev.get("f6")):
+            by_symbol[sym] = r
+
+    groups: dict[str, list[dict]] = {}
+    for r in by_symbol.values():
+        base = _company_base_name(str(r.get("f14") or ""))
+        groups.setdefault(base or f"__sym__{r.get('f12')}", []).append(r)
+
+    dropped: set[int] = set()
+    for group in groups.values():
+        if len(group) < 2:
+            continue
+        caps = [_row_float(r.get("f20")) for r in group]
+        positive = [c for c in caps if c > 0]
+        if not positive or max(positive) / min(positive) > _DUAL_CLASS_CAP_RATIO:
+            continue
+        keep = max(group, key=lambda r: _row_float(r.get("f6")))
+        for r in group:
+            if r is not keep:
+                dropped.add(id(r))
+    return [r for r in rows if id(r) not in dropped and by_symbol.get(str(r.get("f12") or "").strip().upper()) is r]
+
+
 def _all_market_rows() -> list[dict]:
     """全市场行情, 腾讯优先, 东财兜底。
 
@@ -1506,6 +1575,7 @@ def _all_market_rows() -> list[dict]:
             logger.warning("us_market: 腾讯全市场失败, 回落东财: %s", exc)
             rows = _em_all_rows()
             _cache_put("all_rows_src", "eastmoney")
+        rows = _strip_dual_class(rows)
         _cache_put("all_rows", rows)
         return rows
 
@@ -2758,6 +2828,34 @@ def _refresh_breadth_async() -> None:
             _breadth_state["pending"] = False
 
     threading.Thread(target=worker, name="us-breadth", daemon=True).start()
+
+
+def top_by_amount(limit: int = 100) -> dict:
+    """全市场当日成交额排序前 N 名（给交易闸门用：成交额全市场 Top100）。
+
+    复用 _all_market_rows 缓存（腾讯优先，盘中 60s / 休市 300s），只保留
+    现价 > 0 且成交额 > 0 的标的，按成交额降序给出 1 起排名。
+    """
+    limit = max(1, min(500, int(limit)))
+    rows = _all_market_rows()
+    items: list[dict] = []
+    for r in rows:
+        item = _quote_row(r)
+        if not item["symbol"] or (item.get("price") or 0) <= 0:
+            continue
+        if (item.get("amount") or 0) <= 0:
+            continue
+        items.append(item)
+    items.sort(key=lambda x: x.get("amount") or 0, reverse=True)
+    out = []
+    for i, item in enumerate(items[:limit], start=1):
+        out.append({
+            "rank": i, "symbol": item["symbol"], "name": item.get("name") or "",
+            "price": item.get("price"), "amount": item.get("amount"),
+            "volume": item.get("volume"), "change_pct": item.get("change_pct"),
+        })
+    return {"as_of": datetime.now(US_TZ).isoformat(timespec="seconds"),
+            "count": len(out), "rows": out}
 
 
 def breadth() -> dict | None:

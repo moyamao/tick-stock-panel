@@ -589,6 +589,52 @@ def test_dispatch_cap_weighted_breadth_differs_from_count_breadth(monkeypatch):
     assert out["count_up_pct"] == pytest.approx(100 / 3, abs=0.1)
 
 
+def test_strip_dual_class_keeps_primary_ticker():
+    """多股份类别只留成交额最大的主代码; 同名但市值差很多的不同公司不合并。"""
+    rows = [
+        {"f12": "GOOGL", "f14": "谷歌-A", "f6": 6.4e9, "f20": 3564e9},
+        {"f12": "GOOG", "f14": "谷歌-C", "f6": 3.8e9, "f20": 3516e9},
+        {"f12": "FOXA", "f14": "福克斯公司-A", "f6": 306e6, "f20": 41.5e9},
+        {"f12": "FOX", "f14": "福克斯公司-B", "f6": 48e6, "f20": 37.1e9},
+        {"f12": "UBSI", "f14": "联合银行", "f6": 40e6, "f20": 5.5e9},
+        {"f12": "UNB", "f14": "联合银行", "f6": 0.08e6, "f20": 0.11e9},
+        {"f12": "SPCE", "f14": "维珍银河", "f6": 7e6, "f20": 0.17e9},
+        {"f12": "SPFI", "f14": "维珍银河", "f6": 5e6, "f20": 0.69e9},
+    ]
+    kept = {r["f12"] for r in um._strip_dual_class(rows)}
+    assert kept == {"GOOGL", "FOXA", "UBSI", "UNB", "SPCE", "SPFI"}
+
+
+def test_strip_dual_class_dedupes_same_symbol_prefix_match():
+    """腾讯批量报价按前缀会带回同公司另一类别且挂在同一 f12 下: 留成交额大的那条。"""
+    rows = [
+        {"f12": "HEI", "f14": "海科航空", "f6": 144e6, "f20": 48.4e9},
+        {"f12": "HEI", "f14": "海科航空", "f6": 117e6, "f20": 35.7e9},
+        {"f12": "BRK", "f14": "伯克希尔", "f6": 133e6, "f20": 1243e9},
+        {"f12": "BRK", "f14": "伯克希尔B", "f6": 2221e6, "f20": 1241e9},
+    ]
+    kept = um._strip_dual_class(rows)
+    assert [(r["f12"], r["f14"]) for r in kept] == [("HEI", "海科航空"), ("BRK", "伯克希尔B")]
+
+
+def test_dispatch_does_not_double_count_dual_class(monkeypatch):
+    """GOOGL/GOOG 各报全公司市值, 不剔除等于把 Alphabet 权重翻倍。"""
+    rows = [
+        {"f12": "GOOGL", "f14": "谷歌-A", "f3": 1.0, "f6": 6.4e9, "f20": 3564e9},
+        {"f12": "GOOG", "f14": "谷歌-C", "f3": 0.0, "f6": 3.8e9, "f20": 3516e9},
+        {"f12": "XYZ", "f14": "其他公司", "f3": 0.0, "f6": 1e9, "f20": 100e9},
+    ]
+    monkeypatch.setattr(um, "_tx_all_rows", lambda: rows)
+    um._cache.clear()
+    out = um.dispatch_stats()
+    assert out["n"] == 2
+    assert out["weighted_pct"] == pytest.approx(3564 / 3664, abs=1e-3)
+    assert out["top"][0]["symbol"] == "GOOGL"
+    assert out["top"][0]["contrib"] == pytest.approx(3564 / 3664, abs=1e-3)
+    assert "GOOG" not in [x["symbol"] for x in out["top"]]
+    um._cache.clear()
+
+
 # ── VIX 与期限结构 ─────────────────────────────────────────────────────────
 def _quotes(vix=23.81, vix9d=24.1, vix3m=23.82, vvix=107.84, time="2026-11-27T13:15:00"):
     def node(last):
