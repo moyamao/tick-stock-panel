@@ -382,3 +382,49 @@ def test_sync_adj_factor_etf_custom_empty_falls_back_to_tickflow(tmp_path, monke
     assert affected == [ETF]
     stored = pl.read_parquet(tmp_path / "adj_factor_etf" / "all.parquet")
     assert stored["ex_factor"][0] == pytest.approx(EX_FACTOR)
+
+
+def test_sync_adj_factor_etf_custom_empty_without_tickflow_cap_skips_instead_of_failing(
+    tmp_path, monkeypatch
+):
+    """fuyao 不提供 ETF 因子且 TickFlow 无原生 adj_factor 权限(Free 档 grant 补授)时:
+
+    不应回退 TickFlow 撞「无除权因子查询权限」把整条盘后管道标 failed,
+    而是告警跳过, 让后续 ETF 日K同步照常进行。
+    """
+    repo = KlineRepository(DataStore(tmp_path))
+    empty = pl.DataFrame(
+        schema={"symbol": pl.String, "trade_date": pl.Date, "ex_factor": pl.Float64}
+    )
+
+    class _EmptyETF:
+        def get_adj_factors(
+            self, symbols, start_time, end_time, asset_type="stock", on_chunk_done=None
+        ):
+            assert asset_type == "etf"
+            return empty
+
+    monkeypatch.setattr(kline_sync.preferences, "get_adj_factor_provider", lambda: "fuyao")
+    monkeypatch.setattr(
+        custom, "provider_has_dataset", lambda name, dataset: name == "fuyao" and dataset == "adj_factor"
+    )
+    monkeypatch.setattr(custom, "get_provider", lambda name: _EmptyETF())
+
+    calls = []
+
+    class _Klines:
+        def ex_factors(self, symbols, **kwargs):
+            calls.append(symbols)
+            raise AssertionError("TickFlow 无权限时不应被调用")
+
+    monkeypatch.setattr(kline_sync, "get_client", lambda: SimpleNamespace(klines=_Klines()))
+
+    # 模拟 detect_capabilities 后的 capset: 只有自定义源 grant 的 ADJ_FACTOR, 非原生
+    capset = CapabilitySet({Cap.KLINE_DAILY_BATCH: CapabilityLimits(batch=100, rpm=60)})
+    capset.grant(Cap.ADJ_FACTOR, CapabilityLimits(batch=50, rpm=30))
+    assert capset.has(Cap.ADJ_FACTOR) and not capset.has_native(Cap.ADJ_FACTOR)
+
+    written, affected = kline_sync.sync_adj_factor([ETF], repo, capset, asset_type="etf")
+    assert (written, affected) == (0, [])
+    assert calls == []
+    assert not (tmp_path / "adj_factor_etf" / "all.parquet").exists()

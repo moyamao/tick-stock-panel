@@ -41,6 +41,8 @@ class CapabilitySet:
 
     def __init__(self, caps: dict[Cap, CapabilityLimits] | None = None) -> None:
         self._caps: dict[Cap, CapabilityLimits] = dict(caps or {})
+        # 仅靠 grant() 补授的能力(自定义源声明某数据集补的), 原生档位并不具备。
+        self._granted: set[Cap] = set()
 
     def has(self, cap: Cap) -> bool:
         return cap in self._caps
@@ -62,6 +64,16 @@ class CapabilitySet:
         即使无 TickFlow Pro+ 也补上 KLINE_MINUTE_BATCH, 使所有 capset.has() 检查通过。"""
         if cap not in self._caps:
             self._caps[cap] = limits or CapabilityLimits()
+            self._granted.add(cap)
+
+    def has_native(self, cap: Cap) -> bool:
+        """能力来自原生探测(而非自定义源 grant 补授)。
+
+        回退到 TickFlow 等原生源前必须用它判断: grant 只是说明自定义源能提供该
+        数据集, 不代表 TickFlow 也有此权限(例: fuyao 补授 adj_factor 后, ETF 回退
+        TickFlow 仍会撞 Free 档「无除权因子查询权限」)。
+        """
+        return cap in self._caps and cap not in self._granted
 
     def to_dict(self) -> dict[str, dict]:
         return {

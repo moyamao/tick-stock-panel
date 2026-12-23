@@ -758,9 +758,44 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
                 on_chunk_done=on_chunk_done,
             )
             if new_data.is_empty():
-                # 扶摇等自定义源对 ETF 直接空返回, 与「该 ETF 无除权」无法区分;
-                # 有 TickFlow 除权能力时回退, 否则 ETF 日K永远不复权。
                 if asset_type == "etf":
+                    # 扶摇等源只提供股票因子: ETF 落到东财分红送配事件表
+                    # (分红/拆分/份额折算, 本地原始日K提供前收推导事件级因子)。
+                    from app.services import etf_adj_factor
+
+                    new_data = etf_adj_factor.sync_etf_adj_factors(
+                        repo.store.data_dir,
+                        symbols,
+                        start_time,
+                        end_time,
+                        on_chunk_done=on_chunk_done,
+                    )
+                    if not new_data.is_empty():
+                        added, affected = _merge_adj_factor_store(
+                            repo.store.data_dir / "adj_factor_etf" / "all.parquet",
+                            new_data,
+                            metadata=metadata,
+                        )
+                        logger.info(
+                            "东财 ETF 复权因子 merged: +%d new rows, %d changed symbols",
+                            added, len(affected),
+                        )
+                        return added, affected
+                    if etf_adj_factor.has_local_etf_daily(repo.store.data_dir):
+                        logger.info("ETF 复权因子: 东财事件表本轮无窗口内新事件")
+                        return 0, []
+                # 扶摇等自定义源对 ETF 直接空返回, 与「该 ETF 无除权」无法区分;
+                # TickFlow 原生具备除权能力时回退, 否则 ETF 日K永远不复权。
+                # 注意: capset.has() 可能只是自定义源 grant 的 (has_native=False),
+                # 此时回退 TickFlow 必撞「无除权因子查询权限」, 应跳过而非报错。
+                if asset_type == "etf":
+                    if not capset.has_native(Cap.ADJ_FACTOR):
+                        logger.warning(
+                            "ETF 复权因子跳过: 自定义源 %s 不提供 ETF 因子, 且 TickFlow 当前档位无 adj_factor 权限"
+                            " (ETF 日K 将按不复权同步)",
+                            provider_name,
+                        )
+                        return 0, []
                     logger.info(
                         "custom adj_factor provider %s returned no ETF rows, falling back to TickFlow",
                         provider_name,

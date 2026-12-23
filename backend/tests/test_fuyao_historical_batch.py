@@ -439,14 +439,16 @@ def test_unknown_symbol_preserves_local_history_and_reports_zero_rows(monkeypatc
     assert_frame_equal(stored.filter(pl.col("symbol") == "000004.SZ").select(old.columns), old)
 
 
-# ── 配额/限流: 立刻中止, 不做逐只回退 ──────────────────────────────────
-def test_rate_limited_batch_aborts_instead_of_retrying_every_symbol(monkeypatch):
-    """批量接口被配额拒绝时, 逐只回退必然也失败, 必须立刻上抛。
+# ── 限流: 瞬时限流退避重试, 今日额度用尽才立刻中止 ─────────────────────
+def test_rate_limited_batch_retries_with_backoff_then_aborts(monkeypatch):
+    """瞬时限流 (rate_limited) 先退避重试, 重试用尽才上抛; 不逐只无脑回退。
 
     2026-12-10 实测: 15:35 盘后管道批量接口 HTTP 429 后, 代码按 10 只一组继续
-    回退单标的, 5580 只 × 0.12s 的无效请求既拖长限流窗口, 又占着管道跑不了别的
-    分支, 当天日K因此没定稿 → 次日启动自检发现「停机前的盘中快照」。
+    回退单标的, 5580 只 × 0.12s 的无效请求既拖长限流窗口, 又占着管道跑不了别的分支。
+    2026-12-14~17 反过来: 撞上 429 一次都不重试就整轮中止, 盘后管道连续 failed。
+    现在: 只按退避曲线重试同类 HTTP 调用 (次数有限), 仍失败再上抛。
     """
+    monkeypatch.setattr(fp, "_RATE_LIMIT_RETRY_DELAYS_S", (0.0, 0.0))
 
     def respond(request):
         return httpx.Response(429, json={"code": 4001, "message": "User quota exceeded: rate_limited"})
@@ -459,8 +461,49 @@ def test_rate_limited_batch_aborts_instead_of_retrying_every_symbol(monkeypatch)
     finally:
         client.close()
     assert "配额受限" in str(err.value)
-    # 只发了第一组就停: 没有逐只打到 historical
-    assert [r.url.path for r in calls] == ["/api/a-share/prices/historical-batch"]
+    # 首请 + 2 次重试都打在批量接口, 没有逐只打到 historical
+    assert [r.url.path for r in calls] == ["/api/a-share/prices/historical-batch"] * 3
+
+
+def test_rate_limited_batch_recovers_after_transient_429(monkeypatch):
+    """瞬时限流只影响当前这一次: 重试成功后应返回完整日K, 不丢标的。"""
+    monkeypatch.setattr(fp, "_RATE_LIMIT_RETRY_DELAYS_S", (0.0,))
+    attempts = {"batch": 0}
+
+    def respond(request):
+        attempts["batch"] += 1
+        if attempts["batch"] == 1:
+            return httpx.Response(429, json={"code": 4001, "message": "User quota exceeded: rate_limited"})
+        symbols = request.url.params["thscodes"].split(",")
+        return httpx.Response(200, json=_payload([_group(s) for s in symbols]))
+
+    client, calls = _http_client(monkeypatch, respond)
+    provider = _provider(monkeypatch, client)
+    try:
+        rows = provider._historical_batch_rows(["000001.SZ", "600519.SH"], DAY, DAY)
+    finally:
+        client.close()
+    assert {r["symbol"] for r in rows} == {"000001.SZ", "600519.SH"}
+    assert len(calls) == 2
+
+
+def test_daily_quota_exhausted_aborts_without_retrying(monkeypatch):
+    """daily_limited 是当日额度用尽, 当天重试没有意义, 应第一次就上抛。"""
+    attempts = {"n": 0}
+
+    def respond(request):
+        attempts["n"] += 1
+        return httpx.Response(200, json={"code": 4001, "message": "User quota exceeded: daily_limited"})
+
+    client, calls = _http_client(monkeypatch, respond)
+    provider = _provider(monkeypatch, client)
+    try:
+        with pytest.raises(ProviderRequestError) as err:
+            provider._historical_batch_rows(["000001.SZ", "600519.SH"], DAY, DAY)
+    finally:
+        client.close()
+    assert "配额受限" in str(err.value)
+    assert attempts["n"] == 1 and len(calls) == 1
 
 
 def test_envelope_quota_error_is_recognised_as_rate_limited():

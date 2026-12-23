@@ -66,6 +66,24 @@ def _client_ip(request: Request) -> str:
     return direct or "unknown"
 
 
+# 回环别名: 浏览器从 localhost 打开、接口经 127.0.0.1 转发 (或反之) 时 netloc 字面不同,
+# 但仍是同一台机器上的同一个端口, 应视为同源。只认这三个回环主机名, 不放开局域网/公网主机。
+_LOOPBACK_ORIGIN_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def origin_matches_host(origin: str, host: str) -> bool:
+    """Origin 与请求 Host 是否同源 (含回环别名且端口一致)。"""
+    if urlsplit(origin).netloc == host:
+        return True
+    o = urlsplit(origin)
+    h = urlsplit(f"//{host}")
+    return (
+        (o.hostname or "") in _LOOPBACK_ORIGIN_HOSTNAMES
+        and (h.hostname or "") in _LOOPBACK_ORIGIN_HOSTNAMES
+        and o.port == h.port
+    )
+
+
 def is_cross_origin_request(
     request: Request,
     allowed_origins: tuple[str, ...] | list[str] = (),
@@ -75,7 +93,7 @@ def is_cross_origin_request(
     if origin:
         if origin in allowed_origins:
             return False
-        if urlsplit(origin).netloc != (request.headers.get("host") or ""):
+        if not origin_matches_host(origin, request.headers.get("host") or ""):
             return True
     if request.headers.get("sec-fetch-site") == "cross-site":
         return not (origin and origin in allowed_origins)
@@ -91,7 +109,7 @@ def require_management(request: Request) -> None:
     if request.headers.get("authorization"):
         raise HTTPException(403, "管理操作仅供面板管理会话使用")
     origin = (request.headers.get("origin") or "").strip()
-    if origin and urlsplit(origin).netloc != (request.headers.get("host") or ""):
+    if origin and not origin_matches_host(origin, request.headers.get("host") or ""):
         raise HTTPException(403, "管理操作需要同源访问")
     if request.headers.get("sec-fetch-site") == "cross-site":
         raise HTTPException(403, "拒绝跨站管理请求")

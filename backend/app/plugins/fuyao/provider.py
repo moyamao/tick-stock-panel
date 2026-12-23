@@ -36,6 +36,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from typing import TypeVar
 
 import polars as pl
 import pyarrow.parquet as pq
@@ -84,6 +85,55 @@ _DAILY_DUMP_COLUMNS = [
     "thscode", "adjusted", "date_ms", "open_price", "high_price", "low_price",
     "close_price", "volume", "turnover",
 ]
+
+# 扶摇限流 (HTTP 429 / 信封 code=4001) 按服务端 message 分两种:
+#   rate_limited  — 请求过快, 等一会儿就恢复, 应退避重试;
+#   daily_limited — 当日额度用尽, 当天不会再恢复, 立即上抛交上层次日/自检补。
+# 2026-12-14~17 实测: 15:35 盘后管道取当日日K时 10d dump 尚未发布当日数据,
+# 逐只补拉撞上 rate_limited 即被当作「配额耗尽」整轮中止, 盘后管道连续 failed;
+# 而第二天早上 dump 更新后又自动补齐, 数据始终靠兜底而非正跑。
+_RATE_LIMIT_RETRY_DELAYS_S = (1.0, 2.0, 4.0, 8.0, 16.0)
+_RATE_LIMIT_MAX_SLEEP_S = 60.0
+
+
+def _is_daily_quota_exhausted(err: FuyaoError) -> bool:
+    """是否「今日额度用尽」而非瞬时限流; 不能靠退避恢复。"""
+    text = f"{err} {getattr(err, 'api_message', '') or ''}".lower()
+    return "daily_limited" in text or "daily quota" in text
+
+
+def _retry_delay_s(err: FuyaoError, attempt: int) -> float:
+    """本次重试前等待秒数: 优先服务端 Retry-After, 否则指数退避。"""
+    retry_after = getattr(err, "retry_after", None)
+    if isinstance(retry_after, (int, float)) and retry_after >= 0:
+        return min(float(retry_after), _RATE_LIMIT_MAX_SLEEP_S)
+    index = min(attempt, len(_RATE_LIMIT_RETRY_DELAYS_S) - 1)
+    return _RATE_LIMIT_RETRY_DELAYS_S[index]
+
+
+_T = TypeVar("_T")
+
+
+def _fuyao_call_with_retry(fn: Callable[[], _T], *, what: str) -> _T:
+    """执行扶摇请求; 仅对瞬时限流 (rate_limited) 退避重试, 其余错误原样上抛。"""
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except FuyaoError as err:
+            if (
+                not err.rate_limited
+                or _is_daily_quota_exhausted(err)
+                or attempt >= len(_RATE_LIMIT_RETRY_DELAYS_S)
+            ):
+                raise
+            delay = _retry_delay_s(err, attempt)
+            attempt += 1
+            logger.warning(
+                "扶摇限流 %s, %.1fs 后重试 (%d/%d): %s",
+                what, delay, attempt, len(_RATE_LIMIT_RETRY_DELAYS_S), err,
+            )
+            time.sleep(delay)
 
 
 def get_api_key() -> str:
@@ -345,11 +395,15 @@ class FuyaoProvider:
         if memo is not None and memo.exists():
             return memo
         client = self._get_client()
-        info = client.dump_download_url(dump_kind)
+        info = _fuyao_call_with_retry(
+            lambda: client.dump_download_url(dump_kind), what=f"dump {dump_kind} 下载链接",
+        )
         release = _release_of(str(info.get("presigned_url") or ""))
         dest = _cache_dir() / f"{cache_prefix}__{release}.parquet"
         if not dest.exists():
-            client.download_dump(dump_kind, dest)
+            _fuyao_call_with_retry(
+                lambda: client.download_dump(dump_kind, dest), what=f"dump {dump_kind} 下载",
+            )
             for old in dest.parent.glob(f"{cache_prefix}__*.parquet"):
                 if old.name != dest.name:
                     old.unlink(missing_ok=True)
@@ -722,12 +776,14 @@ class FuyaoProvider:
                 if not batch:
                     continue
                 try:
-                    grouped = client.historical_kline_batch(batch, start, chunk_end)
+                    grouped = _fuyao_call_with_retry(
+                        lambda: client.historical_kline_batch(batch, start, chunk_end),
+                        what=f"批量日K {len(batch)} 只",
+                    )
                 except FuyaoError as err:
                     if err.rate_limited:
-                        # 配额耗尽/限速时逐只回退也必然失败, 而且 5580 只 × 0.12s
-                        # 会把限流窗口拖到十几分钟、全部落空, 期间还占着管道跑不了
-                        # 别的分支。直接上抛, 交给上层按退避重试。
+                        # 重试完仍限流: 继续逐只回退也必然失败 (而且 5580 只 × 0.12s
+                        # 会把限流窗口拖到十几分钟、全部落空), 上抛交给上层处理。
                         raise ProviderRequestError(f"扶摇日K配额受限, 本轮中止: {err}") from err
                     logger.warning("扶摇批量日K不可用,回退单标的接口 (%d 只): %s", len(batch), err)
                     grouped = {}
@@ -737,7 +793,12 @@ class FuyaoProvider:
                         bars = grouped[symbol]
                     else:
                         try:
-                            bars = client.historical_kline(symbol, start, chunk_end, adjust="none")
+                            bars = _fuyao_call_with_retry(
+                                lambda symbol=symbol: client.historical_kline(
+                                    symbol, start, chunk_end, adjust="none"
+                                ),
+                                what=f"历史日K {symbol}",
+                            )
                         except FuyaoError as err:
                             if err.rate_limited:
                                 raise ProviderRequestError(
@@ -763,7 +824,10 @@ class FuyaoProvider:
         while s <= e:
             chunk_end = min(e, s + _HIST_MAX_SPAN_MS - 1)
             try:
-                out.extend(self._get_client().historical_kline(symbol, s, chunk_end, adjust="none"))
+                out.extend(_fuyao_call_with_retry(
+                    lambda: self._get_client().historical_kline(symbol, s, chunk_end, adjust="none"),
+                    what=f"历史日K {symbol}",
+                ))
             except FuyaoError as err:
                 logger.warning("扶摇日K拉取失败 %s [%s ~ %s]: %s", symbol, start_d, end_d, err)
                 break

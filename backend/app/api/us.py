@@ -83,6 +83,15 @@ def us_tick(symbols: str = Query(..., min_length=1, max_length=512)) -> dict:
 
 
 
+@router.get("/rank")
+def us_rank(limit: int = Query(100, ge=1, le=500)) -> dict:
+    """全市场当日成交额前 N 名（交易闸门：成交额全市场 Top100）。"""
+    try:
+        return us_market.top_by_amount(limit)
+    except us_market.UsMarketError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
 @router.get("/fast_rise")
 def us_fast_rise_view() -> dict:
     """美股速涨监控: 最近 1 分钟急拉 >=2% 的个股 (全市场口径, 后台每 8 秒采样)。"""

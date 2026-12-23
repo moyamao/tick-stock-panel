@@ -1,6 +1,7 @@
 """HTTP 中间件：性能埋点、访问认证、API Token 网关与 CORS。"""
 from __future__ import annotations
 
+import logging
 import time
 
 from fastapi import FastAPI, Request
@@ -10,13 +11,28 @@ from fastapi.responses import JSONResponse
 from app.api import auth as auth_api
 from app.config import settings
 
+logger = logging.getLogger(__name__)
+
+# 本机面板自己的访问地址: Vite dev 3011 / 后端 3018 的回环写法。
+# 经端口转发/预览代理访问时 Host 头可能被改写 (Origin 仍是这些地址),
+# 字面比对 netloc 会误判为跨站, 因此这些来源始终放行写请求。
+_LOCAL_PANEL_ORIGINS = (
+    "http://127.0.0.1:3011",
+    "http://localhost:3011",
+    "http://127.0.0.1:3018",
+    "http://localhost:3018",
+)
+
 # CORS 允许来源白名单: 默认为空 (仅同源访问, 防止任意恶意网页跨域读/写本机面板)。
 # 生产/桌面/Docker/Vite 代理均天然同源; 确有独立外部前端需求时通过 CORS_ALLOW_ORIGINS 配置。
-_CORS_ALLOW_ORIGINS = tuple(
-    origin.strip().rstrip("/")
-    for origin in settings.cors_allow_origins.split(",")
-    if origin.strip() and origin.strip() != "*"
-)
+_CORS_ALLOW_ORIGINS = tuple(dict.fromkeys([
+    *(
+        origin.strip().rstrip("/")
+        for origin in settings.cors_allow_origins.split(",")
+        if origin.strip() and origin.strip() != "*"
+    ),
+    *_LOCAL_PANEL_ORIGINS,
+]))
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 # 访问认证白名单: /api/auth/* (设密码/登录本身)、/health 等探活。
@@ -70,6 +86,16 @@ async def auth_middleware(request: Request, call_next):
         and not authz.startswith("Bearer ")
         and auth_api.is_cross_origin_request(request, _CORS_ALLOW_ORIGINS)
     ):
+        # 记下请求头, 便于定位是 Host 被代理改写 / 沙盒 iframe 还是别的来源
+        logger.warning(
+            "拒绝跨站写请求: %s %s origin=%r host=%r sec-fetch-site=%r referer=%r",
+            request.method,
+            path,
+            request.headers.get("origin"),
+            request.headers.get("host"),
+            request.headers.get("sec-fetch-site"),
+            request.headers.get("referer"),
+        )
         return JSONResponse(status_code=403, content={"detail": "拒绝跨站写请求"})
     # 白名单放行(设密码/登录/探活本身不拦)
     if path.startswith(_AUTH_WHITELIST_PREFIX) or path in _AUTH_WHITELIST_EXACT:
