@@ -15,7 +15,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from math import isfinite
 
 import polars as pl
 from tivelo_backtest.legacy.minute_replay import MinuteReplayResult, replay_minute_signals
@@ -50,7 +51,7 @@ def minute_day_freqs(repo, start: date, end: date, asset_type: str = "stock") ->
     return {day: "1m" for day in repo.list_minute_dates(start, end, asset_type)}
 
 
-def minute_replay_feature_plan(daily_bars: int):
+def minute_replay_feature_plan(daily_bars: int, asset_type: str = "stock"):
     """分钟回测的日线面板加载计划。
 
     execution_backend 用 polars_expr 走"按需计算信号"路径: enriched 分区只落
@@ -60,15 +61,16 @@ def minute_replay_feature_plan(daily_bars: int):
     # 函数级导入规避与 strategy.py 的循环依赖 (strategy 顶层导入本模块)。
     from app.backtest.strategy import ResolvedFeaturePlan
 
+    etf = asset_type == "etf"
+    stock_signals = frozenset({"signal_limit_up", "signal_limit_down", "signal_broken_limit_up"})
     return ResolvedFeaturePlan(
-        base_columns=MINUTE_DAILY_PANEL_COLUMNS,
+        base_columns=(MINUTE_DAILY_PANEL_COLUMNS - stock_signals - {"turnover_rate"}
+                      if etf else MINUTE_DAILY_PANEL_COLUMNS),
         intermediate_columns=frozenset(),
         indicator_columns=frozenset(),
-        signal_columns=frozenset({
-            "signal_limit_up", "signal_limit_down", "signal_broken_limit_up",
-        }),
+        signal_columns=frozenset() if etf else stock_signals,
         matrix_columns=frozenset(),
-        instrument_columns=MINUTE_INSTRUMENT_COLUMNS,
+        instrument_columns=frozenset({"name"}) if etf else MINUTE_INSTRUMENT_COLUMNS,
         warmup_bars=max(daily_bars, 1),
         full_feature_fallback=False,
         execution_backend="polars_expr",
@@ -107,6 +109,45 @@ def _trigger_hhmm(value) -> str:
     return text[-5:] if text else ""
 
 
+def _signal_minute_close(row: dict, history: pl.DataFrame) -> tuple[datetime, float] | None:
+    """核实信号分钟确有成交。引擎按该时点查涨停，避免用日终封板反推早盘不可买。"""
+    trigger = row.get("last_datetime")
+    if not isinstance(trigger, datetime) or not {"symbol", "datetime", "close", "volume"} <= set(history.columns):
+        return None
+    bar = history.filter(pl.col("symbol") == row["symbol"], pl.col("datetime") == trigger)
+    if bar.height != 1:
+        return None
+    price, volume = bar["close"].item(), bar["volume"].item()
+    if not all(x is not None and isfinite(x) and x > 0 for x in (price, volume)):
+        return None
+    # 使用行情原列，避免把策略输出的展示价或另一种复权口径带进撮合。
+    return trigger, price
+
+
+def replay_etf_signals(panel, *, evaluate_day, format_time, on_signal=None, **kwargs):
+    """旧引擎仅支持按代码取分。ETF 回放按触发分钟恢复每行评分和委托参数。"""
+    scores = {}
+
+    def evaluate(day, *frames):
+        result = evaluate_day(day, *frames)
+        if result is None:
+            return None
+        rows, _ = result
+        for row in rows:
+            key = day, str(row["symbol"]), format_time(row["last_datetime"])
+            if key in scores:
+                raise ValueError(f"{key} 同一分钟存在重复的 ETF 信号")
+            scores[key] = float(row.get("score") or 0)
+            if on_signal is not None:
+                on_signal(key, row)
+        return rows, {}
+
+    result = replay_minute_signals(panel, evaluate_day=evaluate, format_time=format_time, **kwargs)
+    for hit in result.hits:
+        hit.score = scores[hit.trade_date, hit.symbol, hit.trigger_time]
+    return result
+
+
 class MinuteSignalReplayer:
     """逐交易日回放分钟策略, 产出与实盘策略同源的入场命中。"""
 
@@ -128,6 +169,7 @@ class MinuteSignalReplayer:
         evidence=None,
         price_basis: BacktestPriceBasis = "qfq",
         day_freqs: dict[date, str] | None = None,
+        asset_type: str = "stock",
     ) -> dict:
         """注入本机数据、策略和交易规则。回放顺序、价格换算和撮合由引擎统一处理。
 
@@ -138,13 +180,14 @@ class MinuteSignalReplayer:
         universe = symbols or panel.get_column("symbol").unique().to_list()
         audit_days = evidence.minute_sample_days(minute_days) if evidence is not None else set()
         dynamic = price_basis == "dynamic"
-        next_limit = strategy.meta.get("minute_entry") == "next_minute_limit"
+        next_limit = asset_type == "stock" and strategy.meta.get("minute_entry") == "next_minute_limit"
         scanner = None
-        resolver = next_minute_limit if next_limit else None
+        resolver = _signal_minute_close if asset_type == "stock" else None
         active = None
         if next_limit:
             from app.strategy_library import adapter
 
+            resolver = next_minute_limit
             api = adapter(strategy)
             bindings = api.minute_inputs(strategy.meta, repo.store.data_dir, params) if api else None
             if bindings is not None:
@@ -159,7 +202,7 @@ class MinuteSignalReplayer:
             freq = day_freqs.get(day, "1m")
             if freq != "1m" and scanner is None and price_basis != "hfq":
                 # 5m 降级分区没有复权包装, 直读对应周期目录 (原始价口径, 与 1m 一致)。
-                history = repo.get_minute_by_dates(universe, [day], "stock", freq=freq)
+                history = repo.get_minute_by_dates(universe, [day], asset_type, freq=freq)
                 if evidence is not None and not history.is_empty():
                     evidence.record_frame(f"minute_replay/{day}", history)
                 return history
@@ -168,7 +211,7 @@ class MinuteSignalReplayer:
                 if evidence is not None and not history.is_empty():
                     evidence.record_frame(f"minute_replay/{day}", history)
                 return history
-            history = reader(universe, [day], "stock")
+            history = reader(universe, [day], asset_type)
             if history.is_empty():
                 return history
             if price_basis == "hfq" and LEGACY_PRICE_SCALE in panel.columns:
@@ -191,7 +234,7 @@ class MinuteSignalReplayer:
         def evaluate_day(day, history, current, daily_history):
             nonlocal sampled_signal
             context = StrategyDataContext(
-                asset_type="stock",
+                asset_type=asset_type,
                 # 契约声明保持 "1m" (minute_filter 策略强制 timeframes == ["1m"]),
                 # 真实 bar 周期放 bar_freq —— 降级日用 5m 时策略可感知窗口时长差异。
                 timeframe="1m",
@@ -211,11 +254,11 @@ class MinuteSignalReplayer:
             try:
                 result = evaluate(context)
             except ValueError:
-                if dynamic or next_limit:
+                if dynamic or next_limit or asset_type == "etf":
                     raise
                 return None
             # 额外检查动态回测的首个信号日，保留原有日历抽样。
-            first_signal = (dynamic or scanner is not None) and not sampled_signal and bool(result.rows)
+            first_signal = (dynamic or asset_type == "etf" or scanner is not None) and not sampled_signal and bool(result.rows)
             if evidence is not None and (day in audit_days or first_signal):
                 evidence.check_minute(
                     history, result, lambda variant: evaluate(replace(context, history=variant)),
@@ -244,7 +287,8 @@ class MinuteSignalReplayer:
         """只检查分钟命中的调用方也沿用同一个引擎入口。"""
         if panel.is_empty():
             return MinuteReplayResult()
-        day_freqs = minute_day_freqs(self.engine.repo, start, end, "stock")
+        asset_type = kwargs.get("asset_type", "stock")
+        day_freqs = minute_day_freqs(self.engine.repo, start, end, asset_type)
         inputs = self.inputs(
             strategy, panel=panel,
             minute_days=sorted(day_freqs), day_freqs=day_freqs, **kwargs,
@@ -253,6 +297,7 @@ class MinuteSignalReplayer:
             from tivelo_backtest.legacy.minute_prices import prepare_minute_panel
 
             panel = prepare_minute_panel(panel, inputs["price_view"])
-        return replay_minute_signals(
+        replay = replay_etf_signals if kwargs.get("asset_type") == "etf" else replay_minute_signals
+        return replay(
             panel, start=start, end=end, progress_cb=progress_cb, cancel_event=cancel_event, **inputs,
         )
