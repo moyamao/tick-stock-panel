@@ -27,6 +27,7 @@
 """
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -47,6 +48,18 @@ UA = {
                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"),
     "Referer": "https://quote.eastmoney.com/",
 }
+# 备用源: 新浪 1 分钟 K 线。东财 push2his kline/trends2 会整段重置连接
+# (RemoteDisconnected, 2026-12-24 盘中实测持续失败), 此时降级到新浪;
+# 实测同一根 K 的 OHLC/amount 与东财完全一致, 仅 volume 单位是「股」需 /100 成「手」。
+SINA_KLINE_URL = (
+    "https://quotes.sina.cn/cn/api/jsonp_v2.php/var%20_=/CN_MarketDataService.getKLineData"
+)
+SINA_UA = {
+    "User-Agent": UA["User-Agent"],
+    "Referer": "https://finance.sina.com.cn/",
+}
+# 东财失败后暂停尝试的秒数, 避免每只标的都白等一次连接重置
+_EM_COOLDOWN_S = 120.0
 
 # 上游支持的粒度 (klt): 1/5/15/30/60 分钟
 _FREQ_KLT = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "60m": 60}
@@ -117,8 +130,23 @@ def _parse_dt(value) -> datetime | None:
     return None
 
 
+def _sina_symbol(symbol: str) -> str | None:
+    """"600000.SH" → "sh600000"; "300608.SZ" → "sz300608"; "920982.BJ" → "bj920982"。"""
+    s = (symbol or "").strip().upper()
+    code, _, mkt = s.partition(".")
+    if not code.isdigit():
+        return None
+    if mkt in ("SH", "SZ", "BJ"):
+        return f"{mkt.lower()}{code}"
+    return f"{'sh' if code.startswith(('5', '6', '9')) else 'sz'}{code}"
+
+
 class EmMinuteProvider:
-    """东财分钟K。stock/etf 通用, 指数走平台独立路径不经此处。"""
+    """东财分钟K。stock/etf 通用, 指数走平台独立路径不经此处。
+
+    东财 push2his kline/trends2 整段重置连接时, 自动降级到新浪 1 分钟 K 线
+    (同口径: 不复权原始价、240 根/日、无 09:30 竞价根, OHLC/amount 与东财一致)。
+    """
 
     name = NAME
     builtin = True
@@ -128,6 +156,7 @@ class EmMinuteProvider:
         self._pool = ThreadPoolExecutor(max_workers=_WORKERS)
         self._rate_lock = threading.Lock()
         self._next_at = 0.0
+        self._em_cooldown_until = 0.0
 
     def close(self) -> None:  # loader.load_all 重建注册表时调用
         pool, self._pool = self._pool, None
@@ -146,6 +175,28 @@ class EmMinuteProvider:
             time.sleep(wait)
 
     def _fetch(self, symbol: str, klt: int) -> list[dict]:
+        if not _secid(symbol):
+            return []
+        # 东财冷却期内直接走备用源, 不再白等一次连接重置
+        if time.monotonic() >= self._em_cooldown_until:
+            try:
+                rows = self._fetch_eastmoney(symbol, klt)
+                self._em_cooldown_until = 0.0
+                return rows
+            except Exception as exc:  # noqa: BLE001 — 东财失败降级新浪
+                self._em_cooldown_until = time.monotonic() + _EM_COOLDOWN_S
+                logger.warning(
+                    "em_minute 东财 fetch %s 失败(%s: %s), 降级新浪并冷却 %.0fs",
+                    symbol, type(exc).__name__, exc, _EM_COOLDOWN_S,
+                )
+        try:
+            return self._fetch_sina(symbol, klt)
+        except Exception as exc:  # noqa: BLE001 — 备用源也失败则交给上层记空
+            logger.warning("em_minute 新浪备用源 fetch %s 失败: %s: %s",
+                           symbol, type(exc).__name__, exc)
+            return []
+
+    def _fetch_eastmoney(self, symbol: str, klt: int) -> list[dict]:
         secid = _secid(symbol)
         if not secid:
             return []
@@ -182,6 +233,49 @@ class EmMinuteProvider:
                 "volume": float(p[5]),
                 "amount": float(p[6]),
             })
+        return rows
+
+    def _fetch_sina(self, symbol: str, klt: int) -> list[dict]:
+        """新浪 1 分钟 K 线备用源 (同口径: 不复权, volume 股→手, amount 元)。"""
+        sina_sym = _sina_symbol(symbol)
+        if not sina_sym:
+            return []
+        # 单次最多 240 根(当日), 取 242 覆盖当前交易日全部已走出的分钟
+        qs = urllib.parse.urlencode({
+            "symbol": sina_sym,
+            "scale": str(klt),
+            "ma": "no",
+            "datalen": "242",
+        })
+        self._throttle()
+        req = urllib.request.Request(f"{SINA_KLINE_URL}?{qs}", headers=SINA_UA)
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            text = resp.read().decode("utf-8", "ignore")
+        start, end = text.find("["), text.rfind("]")
+        if start < 0 or end <= start:
+            return []
+        try:
+            items = json.loads(text[start:end + 1])
+        except ValueError:
+            return []
+        rows: list[dict] = []
+        for item in items or []:
+            dt = _parse_dt(item.get("day"))
+            if dt is None:
+                continue
+            try:
+                rows.append({
+                    "symbol": symbol,
+                    "datetime": dt,
+                    "open": float(item["open"]),
+                    "high": float(item["high"]),
+                    "low": float(item["low"]),
+                    "close": float(item["close"]),
+                    "volume": float(item["volume"]) / 100.0,
+                    "amount": float(item.get("amount") or 0.0),
+                })
+            except (KeyError, TypeError, ValueError):
+                continue
         return rows
 
     def get_minute(
