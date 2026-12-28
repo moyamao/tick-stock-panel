@@ -16,6 +16,7 @@ import { useAdjFactorSyncGate } from '@/components/AdjFactorSyncGate'
 import { STAGE_LABELS } from '@/components/data/ActiveJobCard'
 import { scoreColor, quoteAge } from '@/components/dashboard/shared'
 import { DashboardGrid } from '@/components/dashboard/DashboardGrid'
+import { MultiMarketEmotionBar } from '@/components/MultiMarketEmotionBar'
 import { AddWidgetPanel } from '@/components/dashboard/AddWidgetPanel'
 import { useDashboardLayout } from '@/components/dashboard/useDashboardLayout'
 import { DEFAULT_LAYOUT, widgetDef, type DashboardPreviewSource, type WidgetCtx } from '@/components/dashboard/registry'
@@ -83,6 +84,13 @@ export function Dashboard() {
     placeholderData: (prev) => prev,
   })
   const data = overview.data
+  // 首页多市场情绪条: 三市场统一口径分数 (A股用当前看板 emotion 兜底, 港美读后端落盘快照)
+  const emotionBar = useQuery({
+    queryKey: QK.marketEmotionOverview,
+    queryFn: api.marketEmotionOverview,
+    staleTime: 30_000,
+    refetchInterval: 60_000,
+  })
   const caps = useCapabilities()
   const settings = useSettings()
   const hasDepth = !!caps.data?.capabilities?.['depth5.batch']
@@ -317,6 +325,12 @@ export function Dashboard() {
           )}
         </div>
       </div>
+
+      <MultiMarketEmotionBar
+        snapshots={emotionBar.data?.markets}
+        cn={data.emotion}
+        loading={emotionBar.isLoading}
+      />
 
       {/* 自选实时模式提示: 大盘看板为盘后数据, 仅自选实时。避免用户误读为全市场实时。 */}
       {quoteMode === 'watchlist' && (

@@ -6,7 +6,6 @@
  */
 import type { CSSProperties } from 'react'
 import type { ReactNode } from 'react'
-import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import { BarChart3, BellRing, Flame, Gauge, LineChart, Link2, Sparkles, Target, TrendingUp, TrendingDown, Coins, Repeat } from 'lucide-react'
 import type { AlertEvent, OverviewMarket } from '@/lib/api'
@@ -15,7 +14,7 @@ import { toNavItems, type NavItem } from '@/lib/listNav'
 import type { DimensionMembersTarget } from '@/components/DimensionMembersDialog'
 import { SealedBadge } from '@/components/SealedBadge'
 import { scoreColor, fmtPrice, fmtStockPct, pctClass, compactCount, SectionTitle, MiniMetric, KpiCell, StockNameButton } from './shared'
-import { EmotionScoreConfigDialog } from './EmotionScoreConfigDialog'
+import { emotionBasisText } from '@/components/SentimentRadarCard'
 import {
   IndexTicker, BreadthBar, DistributionBars, EmotionRadar, LadderMini, StockList, HotRankCard, MonitorWidget,
   stockListNav, rankNav,
@@ -63,27 +62,27 @@ function sectionCard(children: ReactNode, opts: { className?: string; style?: CS
   )
 }
 
-/** 情绪雷达卡片 — 自带评分口径配置入口 (齿轮 → 对话框)。
- *  单独成组件是因为对话框开关是卡片级状态, 不放进全局 WidgetCtx。 */
+/** 情绪雷达卡片 — 口径统一由后端 market_emotion 决定 (六维等权 + 历史分位),
+ *  不再提供前端自定义权重: 改权重会让 A 股分数与港美/历史快照失去可比性。 */
 function EmotionRadarCard({ ctx }: { ctx: WidgetCtx }) {
-  const [configOpen, setConfigOpen] = useState(false)
-  return (
+  const em = ctx.data.emotion
+  const delta = em?.delta
+  const deltaText = delta == null || delta === 0 ? '' : ` · 较上日 ${delta > 0 ? '+' : ''}${delta}`
+  return sectionCard(
     <>
-      {sectionCard(
-        <>
-          <SectionTitle
-            icon={Sparkles}
-            title="情绪雷达"
-            hint={`情绪评分 ${ctx.score} · 悬停顶点看构成`}
-            onConfig={() => setConfigOpen(true)}
-            configTitle="配置情绪评分的计算方式"
-          />
-          <EmotionRadar radar={ctx.data.radar} score={ctx.score} detail={ctx.data.emotion?.dimensions} />
-        </>,
-        { style: { borderColor: `${scoreColor(ctx.score)}40` } },
+      <SectionTitle
+        icon={Sparkles}
+        title="情绪雷达"
+        hint={`情绪评分 ${ctx.score} · 悬停顶点看构成${deltaText}`}
+      />
+      <EmotionRadar radar={ctx.data.radar} score={ctx.score} detail={em?.dimensions} />
+      {em && (
+        <div className="truncate px-1 pb-0.5 text-center text-[10px] text-muted" title={emotionBasisText(em)}>
+          {emotionBasisText(em)}
+        </div>
       )}
-      {configOpen && <EmotionScoreConfigDialog onClose={() => setConfigOpen(false)} />}
-    </>
+    </>,
+    { style: { borderColor: `${scoreColor(ctx.score)}40` } },
   )
 }
 

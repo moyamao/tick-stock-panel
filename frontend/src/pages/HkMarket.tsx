@@ -1,12 +1,13 @@
 import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { BarChart3, Loader2, RefreshCw, Sparkles } from 'lucide-react'
-import { api, type HkBar, type HkFastRiseStatus, type HkIndexMa, type HkIndexTile, type HkOverview, type HkQuoteRow, type EmotionDimensionDetail, type EmotionTermDetail } from '@/lib/api'
+import { BarChart3, Loader2, RefreshCw } from 'lucide-react'
+import { api, type HkBar, type HkFastRiseStatus, type HkIndexMa, type HkIndexTile, type HkOverview, type HkQuoteRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { PageHeader } from '@/components/PageHeader'
 import { LightweightDaily } from '@/components/charts/LightweightDaily'
 import { UsIntradayChart } from '@/components/charts/UsIntraday'
-import { BreadthBar, DistributionBars, EmotionRadar } from '@/components/dashboard/widgets'
+import { BreadthBar, DistributionBars } from '@/components/dashboard/widgets'
+import { SentimentRadarCard } from '@/components/SentimentRadarCard'
 import { fmtIndexPct, fmtPrice, MiniMetric, pctClass, scoreColor, SectionTitle } from '@/components/dashboard/shared'
 import type { OHLC } from '@/lib/chart-types'
 
@@ -70,188 +71,6 @@ function toOHLC(bars: HkBar[]): OHLC[] {
       close: Number(b.close),
       volume: Number(b.volume ?? 0),
     }))
-}
-
-/** 港股情绪六维 (0-100)。
- *
- * 语义对齐 A 股/美股看板, 按港股可得字段本地化:
- *   指数     — 四大指数平均涨跌幅                      [-2.5, +2.5]%
- *   广度     — 上涨占比 (仅当日有成交标的)              [20, 80]%    (对应「赚钱」)
- *   量能     — 指数成交额 ÷ 近63日中位额 (按已过时段折算) [0.5, 1.5]× (1.0× 为中性)
- *   风险偏好 — 恒生科技 涨幅 − 恒生指数 涨幅            [-2, +2]pct  (科技跑赢 = risk-on)
- *   抗跌     — 下跌占比 (逆向维度)                      [10, 90]%
- *   动量     — 大中盘涨跌榜中点 (剔微盘)                [-8, +8]%    (对应「主线」)
- * 六维等权, 总分取均值 —— 与 A 股/美股默认等权口径一致, 但绝对分不可跨市场比较。
- *
- * 广度与抗跌同分布两个切面 (与美股页同款已知问题), 保留六维现状便于三市场对读。
- *
- * 「动量」用的不是 rankings 里的原始榜单: 港股涨幅榜头部同样被细价股占满,
- * 后端会先按市值 ≥20 亿港元、成交额 ≥2000 万港元过滤再取中位数。
- */
-function scaleTo(v: number | null, low: number, high: number): number | null {
-  if (v == null || !Number.isFinite(v)) return null
-  return Math.round(Math.min(100, Math.max(0, ((v - low) / (high - low)) * 100)))
-}
-
-function meanPct(rows: HkQuoteRow[], n = 10): number | null {
-  const vals = rows.slice(0, n)
-    .map(r => r.change_pct)
-    .filter((v): v is number => v != null && Number.isFinite(v))
-  if (!vals.length) return null
-  return vals.reduce((a, b) => a + b, 0) / vals.length
-}
-
-function mean(vals: number[]): number | null {
-  return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null
-}
-
-/** 情绪标签沿用后端 A 股口径 (70/55/45/30), 文案一致便于跨页对读。 */
-function sentimentLabel(score: number): string {
-  if (score >= 70) return '强势'
-  if (score >= 55) return '偏暖'
-  if (score >= 45) return '震荡'
-  if (score >= 30) return '偏冷'
-  return '冰点'
-}
-
-/** 单指标 → 子项明细; 缺失按 50 分 (中性) 计入, 与后端 NEUTRAL 语义一致。 */
-function usTerm(
-  key: string, label: string, value: number | null,
-  low: number, high: number, valueText: string,
-): EmotionTermDetail {
-  return {
-    key,
-    label,
-    weight: 1,
-    score: scaleTo(value, low, high) ?? 50,
-    value,
-    value_text: valueText,
-    range_text: `${low} ~ ${high}`,
-  }
-}
-
-/** 各维只含一个子项, 维度分即子项分; invert 维度取 100−x (越高盘面越差)。
- *  weight 记 1 (等权)，与 A 股六维一致 —— 悬停浮层会显示该值，分数里不用它。 */
-function usDimension(
-  key: string, label: string, term: EmotionTermDetail, invert = false,
-): EmotionDimensionDetail {
-  return {
-    key,
-    label,
-    value: invert ? 100 - term.score : term.score,
-    weight: 1,
-    invert,
-    terms: [term],
-  }
-}
-
-function computeSentiment(
-  o: HkOverview | undefined,
-): { score: number; label: string; radar: { key: string; label: string; value: number }[]; dimensions: EmotionDimensionDetail[] } | null {
-  if (!o) return null
-
-  const idxAvg = mean(
-    o.indices.map(t => t.change_pct).filter((v): v is number => v != null && Number.isFinite(v)),
-  )
-
-  const upPct = o.breadth?.up_pct ?? null
-  const downPct = o.breadth && o.breadth.total > 0
-    ? (o.breadth.down / o.breadth.total) * 100
-    : null
-
-  // 量能: 后端有日内成交额占比曲线时 avg_ratio 已是节奏倍数 (pace_basis='curve'),
-  // 直接用; 曲线不可用时才退回「累计 ÷ 中位额」按已过时段线性折算。
-  const curveVol = o.volume_stats?.pace_basis === 'curve'
-  const rawVolRatio = o.volume_stats?.avg_ratio ?? null
-  const sessionPct = o.volume_stats?.session_pct ?? null
-  const volRatio = curveVol || !(sessionPct != null && sessionPct > 0 && sessionPct < 99.5)
-    ? rawVolRatio
-    : rawVolRatio != null
-      ? Math.min(3, Math.max(0.3, rawVolRatio / (sessionPct / 100)))
-      : null
-
-  const hsi = o.indices.find(t => t.code === 'HSI')?.change_pct
-  const hstech = o.indices.find(t => t.code === 'HSTECH')?.change_pct
-  const riskDiff = hsi != null && hstech != null ? hstech - hsi : null
-
-  const gain = meanPct(o.rankings.gainers ?? [])
-  const lose = meanPct(o.rankings.losers ?? [])
-  // 「动量」必须用后端过滤微盘后的取样: 原始涨幅榜前 10 均值会被市值几千万的妖股
-  // 拉到 +60% 以上 (实测), 直接取用会让这一维永远顶格, 失去区分度。
-  const sample = o.sentiment
-  const mid = sample?.mid_pct ?? (gain != null && lose != null ? (gain + lose) / 2 : null)
-
-  // 三项核心数据全缺时不硬算, 避免用 6 个中性 50 分伪装成「震荡」
-  if (idxAvg == null && upPct == null && mid == null) return null
-
-  const dimensions: EmotionDimensionDetail[] = [
-    usDimension('index', '指数', usTerm(
-      'avg_index_pct', '四大指数均涨跌', idxAvg, -2.5, 2.5, idxAvg == null ? '—' : fmtIndexPct(idxAvg),
-    )),
-    usDimension('breadth', '广度', usTerm(
-      'up_pct', '上涨占比', upPct, 20, 80, upPct == null ? '待算' : `${upPct.toFixed(1)}%`,
-    )),
-    usDimension('volume', '量能', usTerm(
-      'vol_ratio', '成交额 / 63日中位', volRatio, 0.5, 1.5,
-      volRatio == null ? '—' : `${volRatio.toFixed(2)}×`,
-    )),
-    usDimension('risk', '风险偏好', usTerm(
-      'tech_main', '恒生科技−恒指', riskDiff, -2, 2,
-      riskDiff == null ? '—' : `${riskDiff >= 0 ? '+' : ''}${riskDiff.toFixed(2)}pct`,
-    )),
-    usDimension('resilience', '抗跌', usTerm(
-      'down_pct', '下跌占比', downPct, 10, 90, downPct == null ? '待算' : `${downPct.toFixed(1)}%`,
-    ), true),
-    usDimension('momentum', '动量', usTerm(
-      'rank_mid', '大中盘涨跌榜中点', mid, -8, 8,
-      mid == null
-        ? '—'
-        : `${fmtIndexPct(mid)}${sample ? `（${sample.n_gain}/${sample.n_lose}只）` : ''}`,
-    )),
-  ]
-
-  const score = Math.round(dimensions.reduce((a, d) => a + d.value, 0) / dimensions.length)
-  return {
-    score,
-    label: sentimentLabel(score),
-    radar: dimensions.map(d => ({ key: d.key, label: d.label, value: d.value })),
-    dimensions,
-  }
-}
-
-function SentimentCard({ sentiment }: { sentiment: ReturnType<typeof computeSentiment> }) {
-  if (!sentiment) {
-    return (
-      <section className="flex items-center justify-center rounded-card border border-border bg-surface/80 px-4 py-6 text-xs text-muted">
-        情绪雷达待算：广度与榜单数据到位后自动出现
-      </section>
-    )
-  }
-  const color = scoreColor(sentiment.score)
-  return (
-    <section
-      className="flex h-full flex-col overflow-hidden rounded-card border border-border bg-surface/80 p-1.5"
-      style={{ borderColor: `${color}40` }}
-    >
-      {/* 与 A 股看板同款结构: 标题行 (情绪评分 + 悬停提示) + 大雷达 (分数在中心),
-          不再把六维分数摊成底部小格 —— 悬停顶点即可看每维构成, 和 A 股操作一致。 */}
-      <SectionTitle
-        icon={Sparkles}
-        title="情绪雷达"
-        hint={`情绪评分 ${sentiment.score} · ${sentiment.label}`}
-      />
-      <div className="flex flex-1 items-center justify-center">
-        {/* w-full 包裹: 组件根节点宽度是 auto, 直接当 flex item 会让 svg 的 w-full 失去参照而塌缩 */}
-        <div className="w-full">
-          <EmotionRadar
-            radar={sentiment.radar}
-            score={sentiment.score}
-            detail={sentiment.dimensions}
-          />
-        </div>
-      </div>
-    </section>
-  )
 }
 
 function BreadthCard({ breadth }: { breadth: HkOverview['breadth'] | undefined }) {
@@ -1270,7 +1089,6 @@ export default function HkMarket() {
   const rows = activeTab === 'fast_rise' ? [] : data?.rankings?.[activeTab] ?? []
   const bars = useMemo(() => toOHLC(kline.data?.bars ?? []), [kline.data])
   const breadth = data?.breadth
-  const sentiment = useMemo(() => computeSentiment(data), [data])
 
   return (
     <div className="flex min-h-full flex-col bg-base">
@@ -1305,7 +1123,7 @@ export default function HkMarket() {
             <BreadthCard breadth={breadth} />
           </div>
           <div className="h-full xl:col-span-3">
-            <SentimentCard sentiment={sentiment} />
+            <SentimentRadarCard emotion={data?.emotion} />
           </div>
           <div className="h-full xl:col-span-3">
             <ActivityCard activity={data?.activity} />

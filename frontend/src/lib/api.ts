@@ -650,12 +650,7 @@ export interface OverviewMarket {
   trend: { above_ma5: number; above_ma20: number; above_ma60: number; above_ma5_pct: number; above_ma20_pct: number; above_ma60_pct: number; new_high: number; new_low: number }
   activity: { avg_turnover: number; high_turnover: number; high_vol_ratio: number; vol_ratio: number }
   radar: { key: string; label: string; value: number }[]
-  emotion: {
-    score: number
-    label: string
-    /** 六维逐子项明细: 实际值 / 归一化区间 / 子项得分，供 hover 解释分数来源 */
-    dimensions?: EmotionDimensionDetail[]
-  }
+  emotion: MarketEmotion
   top_gainers: MarketSnapshotRow[]
   top_losers: MarketSnapshotRow[]
   turnover_leaders: MarketSnapshotRow[]
@@ -852,6 +847,45 @@ export interface EmotionDimensionDetail {
   weight: number
   invert?: boolean
   terms: EmotionTermDetail[]
+}
+
+/** 三市场统一情绪分 (后端 market_emotion)：六维等权，按自身历史分位计分（历史不足 min_history 日退回统一绝对区间） */
+export interface MarketEmotion {
+  score: number
+  label: string
+  radar: { key: string; label: string; value: number }[]
+  dimensions: EmotionDimensionDetail[]
+  /** percentile = 近一年历史分位；range = 冷启动期用统一绝对区间 */
+  basis?: 'percentile' | 'range' | string
+  history_days?: number
+  min_history?: number
+  data_date?: string | null
+  prev_close?: number | null
+  delta?: number | null
+  updated_at?: string
+}
+
+/** 首页多市场情绪条: 某市场最新一份落盘快照 */
+export interface MarketEmotionSnapshot {
+  market: 'cn' | 'hk' | 'us'
+  market_label: string
+  date: string
+  score: number
+  score_label: string
+  prev_close: number | null
+  delta: number | null
+  basis: string
+  history_days: number
+  min_history: number
+  updated_at: string
+}
+
+export interface MarketEmotionOverview {
+  markets: MarketEmotionSnapshot[]
+  basis: string
+  min_history: number
+  window: number
+  thresholds: Record<string, number>
 }
 
 /** 一个子项: 原始指标 → [low, high] 归一化到 0..100, 再按 weight 参与维度合成 */
@@ -3471,6 +3505,8 @@ export interface UsOverview {
   breadth: UsBreadth | null
   /** 过滤微盘后的动量取样; 失败时为 null */
   sentiment?: UsSentimentSample | null
+  /** 统一情绪雷达 (后端 market_emotion, 可跨市场横比) */
+  emotion?: MarketEmotion | null
   /** 量能对比; 失败时为 null */
   volume_stats?: UsVolumeStats | null
   /** 换手率/量比/60日趋势分布; 失败时为 null */
@@ -3619,6 +3655,8 @@ export interface HkOverview {
   indices: HkIndexTile[]
   breadth: HkBreadth | null
   sentiment?: HkSentimentSample | null
+  /** 统一情绪雷达 (后端 market_emotion, 可跨市场横比) */
+  emotion?: MarketEmotion | null
   volume_stats?: HkVolumeStats | null
   activity?: HkActivityStats | null
   dispatch?: HkDispatchStats | null
@@ -3738,6 +3776,7 @@ export const api = {
   usFastRise: () => request<UsFastRiseStatus>('/api/us/fast_rise', { quiet: true }),
 
   hkOverview: () => request<HkOverview>('/api/hk/overview', { quiet: true }),
+  marketEmotionOverview: () => request<MarketEmotionOverview>('/api/market-emotion/overview', { quiet: true }),
   hkFastRise: () => request<HkFastRiseStatus>('/api/hk/fast_rise', { quiet: true }),
   hkKline: (symbol: string, days = 180) =>
     request<HkKline>(`/api/hk/kline?symbol=${encodeURIComponent(symbol)}&days=${days}`, { quiet: true }),

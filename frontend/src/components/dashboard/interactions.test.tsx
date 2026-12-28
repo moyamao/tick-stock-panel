@@ -37,7 +37,7 @@ beforeEach(() => {
       trend: { above_ma5: 0, above_ma20: 0, above_ma60: 0, above_ma5_pct: 0, above_ma20_pct: 0, above_ma60_pct: 0, new_high: 0, new_low: 0 },
       activity: { avg_turnover: 2, vol_ratio: 1.5, high_turnover: 1, high_vol_ratio: 2 },
       radar: [],
-      emotion: { score: 50, label: '中性' },
+      emotion: { score: 50, label: '中性', radar: [], dimensions: [] },
       top_gainers: [first, second],
       top_losers: [],
       turnover_leaders: [],

@@ -895,7 +895,9 @@ def _session_info() -> dict:
     except Exception as exc:  # noqa: BLE001 - 探测失败退回按钟表时间
         errors["session"] = str(exc)
     half_day = False
-    if minutes and minutes < US_SESSION_MINUTES - 30:
+    # 只在「当天真的有交易」时判定: 周末/盘后隔夜 state=closed, 分时量还是上一交易日的;
+    # 若照旧按钟表进度 (100%) 与分钟数据比对, 会把周五半日市在周末误报成「已过 54%」。
+    if state.get("state") in ("open", "post") and minutes and minutes < US_SESSION_MINUTES - 30:
         milestone = minutes / US_SESSION_MINUTES * 100
         # 只有「钟表进度明显跑在成交量进度前面」才是半日市: 盘中 10 点时量本来就没
         # 走完, 光看 minutes < 390 会把每个正常交易日都判成半日市。
@@ -942,6 +944,8 @@ def volume_stats() -> dict:
     else:
         eff_seq = us_intraday_curve.seq_now(datetime.now(US_TZ))
     items: list[dict] = []
+    from app.services.market_emotion import is_us_early_close
+
     for code, full in _TX_INDEX_CODES.items():
         name = next((t["name"] for t in _INDEX_TILES if t["code"] == code), code)
         try:
@@ -961,19 +965,35 @@ def volume_stats() -> dict:
         # 最新 bar 不是当日 (周末/节假日) 时它已是完整交易日, 进度按 100% 算
         is_today = bar_date == state["et_date"]
         ratio = volume / baseline
-        if is_today and curve_ok:
-            p = us_intraday_curve.pace(ratio, eff_seq, code)
-            pace_val, share_val = p["pace"], p["share"]
-        elif is_today:
-            pace_val, share_val = None, None
+        if is_today:
+            # 当日半日市以分时实测分钟数 (_session_info) 为准, 不拿日历规则覆盖盘中判断
+            item_half = half_day
+            eff_seq = float(session["minutes"]) if (half_day and session.get("minutes")) else us_intraday_curve.seq_now(datetime.now(US_TZ))
+            if curve_ok:
+                p = us_intraday_curve.pace(ratio, eff_seq, code)
+                pace_val, share_val = p["pace"], p["share"]
+            else:
+                pace_val, share_val = None, None
         else:
-            # 已收盘: 全天量 ÷ 中位量 就是节奏本身
-            pace_val, share_val = round(ratio, 3), 1.0
+            # 已收盘的历史 bar: 半日市 (感恩节次日/平安夜/7月3日) 全天量天生只有半日,
+            # 直接拿它比「全天中位量」会被读成缩量 (2026-12-24 实测 ratio 0.35~0.48)。
+            # 用 13:00 时的典型累计占比把半日累计量还原成全天等效, 再与中位量比。
+            item_half = bool(is_us_early_close(bar_date))
+            if item_half:
+                hs = us_intraday_curve.cum_share(us_intraday_curve.HALF_DAY_MINUTES, code)
+                if hs is not None and 0.3 < hs < 1.0:
+                    pace_val, share_val = round(ratio / hs, 3), None
+                else:
+                    pace_val, share_val = round(ratio, 3), 1.0
+            else:
+                # 已收盘: 全天量 ÷ 中位量 就是节奏本身
+                pace_val, share_val = round(ratio, 3), 1.0
         items.append({
             "code": code,
             "name": name,
             "date": bar_date,
             "is_today": is_today,
+            "half_day": item_half,
             "volume": volume,
             "baseline": round(baseline, 1),
             "days": len(hist),
@@ -994,7 +1014,8 @@ def volume_stats() -> dict:
         "state": state["state"],
         "session_pct": pct,
         "session_minutes": session.get("minutes"),
-        "half_day": half_day,
+        # 当日半日市, 或回看的最后一根 bar 是半日市 (此时已按 13:00 累计占比还原全天等效)
+        "half_day": bool(half_day or any(i.get("half_day") for i in items)),
         "baseline_days": _VOLUME_BASELINE_DAYS,
         "basis": "指数成分股成交股数合计",
         "items": items,
@@ -3183,6 +3204,16 @@ def overview() -> dict:
     # 全市场扫描是另一条链路 (涨跌统计/换手/背离/榜单都从它派生), 来源单独标,
     # 否则腾讯行情 + 东财指数这种混合状态下, 一个 source 说不清数是谁给的。
     body["scan_source"] = _cache_peek("all_rows_src") or None
+    # 情绪雷达: 与 A 股/港股共用 market_emotion 的统一六维骨架 (指数/广度/量能/
+    # 风险偏好/抗跌/动量), 按自身历史分位计分; 半日市量能置空取中性, 不再被误判缩量。
+    try:
+        from app.services import market_emotion
+
+        metrics, data_date = market_emotion.metrics_from_overview("us", body)
+        body["emotion"] = market_emotion.evaluate("us", metrics, data_date)
+    except Exception as exc:  # noqa: BLE001 - 评分失败不影响看盘其余区块
+        logger.warning("us overview emotion failed: %s", exc)
+        body["emotion"] = None
     has_data = bool(
         body["indices"]
         or body["rankings"]["gainers"]

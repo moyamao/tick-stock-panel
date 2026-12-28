@@ -2691,6 +2691,16 @@ def overview() -> dict:
         "took_ms": int((_now() - started) * 1000),
         "scan_source": _cache_peek("all_rows_src") or None,
     }
+    # 情绪雷达: 与 A 股/美股共用 market_emotion 的统一六维骨架 (指数/广度/量能/
+    # 风险偏好/抗跌/动量), 按自身历史分位计分, 港美分数从此可横比。
+    try:
+        from app.services import market_emotion
+
+        metrics, data_date = market_emotion.metrics_from_overview("hk", body)
+        body["emotion"] = market_emotion.evaluate("hk", metrics, data_date)
+    except Exception as exc:  # noqa: BLE001 - 评分失败不影响看盘其余区块
+        logger.warning("hk overview emotion failed: %s", exc)
+        body["emotion"] = None
     has_data = bool(
         body["indices"]
         or body["rankings"]["gainers"]

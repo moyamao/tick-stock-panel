@@ -588,28 +588,42 @@ def build_market_overview(
     mainline_avg = max([_finite(item.get("avg_pct")) or 0 for item in mainline_items], default=0)
     mainline_cover_pct = max([(_finite(item.get("count")) or 0) / total * 100 for item in mainline_items], default=0) if total else 0
 
-    # 情绪评分 (维度/权重/区间/档位) 走可配置口径: 定义在 app.services.emotion_score,
-    # 用户可在看板「情绪雷达」卡片上改权重与区间。指标名即该模块的 term.key。
-    from app.services import preferences
-    from app.services.emotion_score import compute as compute_emotion
+    # 情绪评分走三市场统一口径 (backend/app/services/market_emotion.py):
+    # 六维骨架与港美逐项对齐 —— 指数=宽基(上证) / 风险偏好=创业板−上证 / 量能=
+    # 全市场成交额÷63日中位 / 抗跌补强跌占比 / 动量=涨停家数+封板率。旧的
+    # 「主线取最强概念 max」「放量占比不分方向」两维已移出总分 (主线仍在
+    # concept_rank/industry_rank 里展示, 不再把分数恒抬在高位)。
+    from app.services import market_emotion
 
-    emotion = compute_emotion({
-        "avg_index_pct": avg_index_pct,
-        "up_pct": up_pct,
-        "avg_pct": avg_pct,
-        "median_pct": median_pct,
-        "strong_diff_pct": strong_diff_pct,
-        "avg_vol_ratio": avg_vol_ratio,
-        "high_vol_pct": high_vol_pct,
-        "limit_up": limit_up,
-        "seal_rate": seal_rate,
-        "max_boards": max_boards,
-        "tier2_count": tier2_count,
-        "down_pct": down_pct,
-        "strong_down_pct": strong_down_pct,
-        # 主线仅在有条目时才有意义: 无条目时该维度取中性 50 (与历史实现一致)
-        **({"mainline_avg": mainline_avg, "mainline_cover_pct": mainline_cover_pct} if mainline_items else {}),
-    }, preferences.get_emotion_score_config())
+    baseline_cmp = amount_baseline if isinstance(amount_baseline, dict) else {}
+    vol_ratio = None
+    vs_avg = _finite(baseline_cmp.get("vs_avg_pct"))
+    if vs_avg is not None and baseline_cmp.get("pace_reliable", True):
+        vol_ratio = 1.0 + vs_avg / 100.0
+
+    breadth_metrics = (
+        {
+            "up_pct": up_pct,
+            "down_pct": down_pct,
+            "avg_pct": avg_pct * 100,
+            "median_pct": median_pct * 100,
+            "strong_down_pct": strong_down_pct,
+        }
+        if total
+        else {}
+    )
+    emotion = market_emotion.evaluate("cn", market_emotion.metrics_cn(
+        indices=indices,
+        breadth=breadth_metrics,
+        vol_ratio=vol_ratio,
+        limit={"limit_up": limit_up, "seal_rate": seal_rate},
+    ), as_of)
+    if emotion is None:
+        emotion = {
+            "score": 50, "label": "暂无", "radar": [], "dimensions": [],
+            "basis": "range", "history_days": 0, "min_history": market_emotion.MIN_HISTORY,
+            "data_date": str(as_of), "prev_close": None, "delta": None,
+        }
 
     radar = emotion["radar"]
     emotion_score = emotion["score"]
@@ -658,9 +672,19 @@ def build_market_overview(
             "vol_ratio": avg_vol_ratio,
         },
         "radar": radar,
-        # dimensions 是六维的逐子项明细 (实际值/归一化区间/子项得分),
+        # dimensions 是六维的逐子项明细 (实际值/归一化区间或分位样本/子项得分),
         # 供卡片 hover 回答「这个顶点为什么是 31 分」; scores 仍以 radar 为准。
-        "emotion": {"score": emotion_score, "label": emotion_label, "dimensions": emotion["detail"]},
+        "emotion": {
+            "score": emotion_score,
+            "label": emotion_label,
+            "dimensions": emotion["dimensions"],
+            "basis": emotion.get("basis"),
+            "history_days": emotion.get("history_days"),
+            "min_history": emotion.get("min_history"),
+            "data_date": emotion.get("data_date"),
+            "prev_close": emotion.get("prev_close"),
+            "delta": emotion.get("delta"),
+        },
         "top_gainers": _top_rows(rows, "change_pct", True),
         "top_losers": _top_rows(rows, "change_pct", False),
         "turnover_leaders": _top_rows(rows, "amount", True),

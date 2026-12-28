@@ -32,6 +32,8 @@ from pathlib import Path
 from app.services import _us_intraday_curve_data as _data
 
 SESSION_MINUTES = 390
+# 半日市 (感恩节次日/平安夜/7月3日) 提前到 13:00 ET 收盘 = 开盘后 210 分钟
+HALF_DAY_MINUTES = 210
 N_POINTS = SESSION_MINUTES + 1
 
 # 开盘头两分钟内曲线还没「站稳」(seq=1 那根含集合竞价, 单个 tick 的误差会被放大)

@@ -26,6 +26,7 @@ from app.api import (
     kline,
     lab,
     lots,
+    market_emotion,
     market_recap,
     mining,
     monitor_rules,
@@ -82,6 +83,7 @@ CORE_ROUTERS = (
     sector_rotation.router,
     stock_analysis.router,
     market_recap.router,
+    market_emotion.router,
     us.router,
     hk.router,
     # 数据管道、扩展数据与引擎任务

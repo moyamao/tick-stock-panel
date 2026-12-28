@@ -1693,6 +1693,52 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         replace_existing=True,
     )
 
+    # ------------------------------------------------------------------
+    # 多市场情绪快照落盘 — 页面没开也要逐日攒样本 (分位基准需要 60~250 个交易日)。
+    # 每市场在各自收盘后抓一次终值 (与盘中页面的刷新互为补充; 同日覆盖):
+    #   港股 16:10 (16:00 收盘) / A 股 16:40 (盘后管道 15:35 与日K兜底之后) /
+    #   美股 06:10 北京 (美东收盘 16:00 = 北京 05:00 冬令, 04:00 夏令) 周二~周六。
+    # 失败只记 WARNING, 情绪历史缺一天不影响看盘。
+    def _market_emotion_capture(markets: tuple[str, ...]):
+        from app.services import market_emotion
+
+        app_state = _get_app_state()
+        repo_ = getattr(app_state, "repo", None) or repo
+        qs = getattr(app_state, "quote_service", None) if app_state else None
+        ds = getattr(app_state, "depth_service", None) if app_state else None
+        out = {}
+        for market in markets:
+            if market == "cn":
+                out[market] = market_emotion.capture_market(
+                    "cn", repo=repo_, quote_service=qs, depth_service=ds,
+                )
+            else:
+                out[market] = market_emotion.capture_market(market)
+        scores = {
+            k: (v.get("score") if isinstance(v, dict) else None) for k, v in out.items()
+        }
+        logger.info("market_emotion capture %s: %s", ",".join(markets), scores)
+        return scores
+
+    scheduler.add_job(
+        _market_emotion_capture, args=[("hk",)],
+        trigger=CronTrigger(day_of_week="mon-fri", hour=16, minute=10, timezone="Asia/Shanghai"),
+        id="market_emotion_hk", max_instances=1, coalesce=True, misfire_grace_time=3600,
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        _market_emotion_capture, args=[("cn",)],
+        trigger=CronTrigger(day_of_week="mon-fri", hour=16, minute=40, timezone="Asia/Shanghai"),
+        id="market_emotion_cn", max_instances=1, coalesce=True, misfire_grace_time=3600,
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        _market_emotion_capture, args=[("us",)],
+        trigger=CronTrigger(day_of_week="tue,wed,thu,fri,sat", hour=6, minute=10, timezone="Asia/Shanghai"),
+        id="market_emotion_us", max_instances=1, coalesce=True, misfire_grace_time=3600,
+        replace_existing=True,
+    )
+
     # 周期性能力重探: 付费 Key 中途过期/续费无需重启即可被发现。
     # 只热更新 app.state.capabilities(API 端点、盘后管道 _pipeline_then_refresh 均读它);
     # 档位变化记 WARNING, 让「Key 失效」在日志/前端可见, 不再静默按旧档位打 403 端点。

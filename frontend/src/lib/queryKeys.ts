@@ -62,6 +62,7 @@ export const QK = {
   quoteInterval:  ['quote-interval'] as const,
   auctionStrategyWindow: ['auction-strategy-window'] as const,
   overviewMarket: (asOf?: string) => ['overview-market', asOf ?? 'latest'] as const,
+  marketEmotionOverview: ['market-emotion', 'overview'] as const,
   indexQuotes:    ['index-quotes'] as const,
 
   // 美股 (旁挂页)
