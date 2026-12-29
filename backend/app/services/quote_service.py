@@ -856,6 +856,7 @@ class QuoteService:
         # _running 置回 True, 老线程只看共享标志会永不退出 (join 超时 + 双轮询)。
         # _thread 指向新线程/None 时, 老循环在下一轮检查点自行退出。
         while self._running and self._enabled and self._thread is threading.current_thread():
+            iter_started = time.monotonic()
             try:
                 # 管道/数据修正运行期间临时暂停取数, 防止与管道写同一批 parquet 竞态。
                 # 线程继续存活 + 分片 sleep, resume() 后即时恢复, 无需重启线程。
@@ -902,10 +903,14 @@ class QuoteService:
             except Exception as e:  # noqa: BLE001
                 logger.warning("行情轮询异常: %s", e)
 
-            waited = 0.0
-            while self._running and self._enabled and waited < self._interval:
-                time.sleep(0.5)
-                waited += 0.5
+            # 周期对齐（2026-12-25）：抓取+处理耗时计入间隔，不再「抓完再睡满 interval」。
+            # 旧实现实际周期 = 抓取(0.5~2s) + interval + 0.5s 睡眠步进，设 6s 实际约 8s。
+            # 睡眠切片 0.1s 并动态读 self._interval：stop()/暂停/改间隔都能快速响应。
+            while self._running and self._enabled and self._thread is threading.current_thread():
+                left = iter_started + float(self._interval) - time.monotonic()
+                if left <= 0:
+                    break
+                time.sleep(min(0.1, left))
 
     def _cleanup_day_scoped_state(self) -> None:
         """按日清理 final 同步状态 (键为 (date, phase), 严格无界累积)。
@@ -1723,18 +1728,20 @@ class QuoteService:
                         fr_events = fast_rise_evaluate(
                             eval_df, self._app_state.repo.store.data_dir, now=cn_now_dt,
                         )
-                        if fr_events:
-                            # 速涨事件落库 MySQL (stock.fast_rise_event), 供跨日统计与回测
-                            try:
-                                from app.services import fast_rise_store
-                                fast_rise_store.save_events(
-                                    "cn", cn_now_dt.date().isoformat(), fr_events, currency="CNY",
-                                )
-                            except Exception as e:  # noqa: BLE001
-                                logger.warning("速涨事件入库失败 (不影响告警): %s", e)
+                        # 落库由 fast_rise.evaluate 内部的全量候选缓冲统一完成
+                        # （推送事件复用记录对象，避免同票同分钟重复行），这里不再单独写库。
                         rule_events += fr_events
                     except Exception as e:  # noqa: BLE001
                         logger.warning("速涨策略评估失败 (不影响其他告警): %s", e)
+                    # 50 秒窗口影子监控：与实盘同口径并行评估，只落盘 data/shadow/*.jsonl，
+                    # 不进 rule_events、不入库、不推送；异常绝不能影响实盘。
+                    try:
+                        from app.services.fast_rise import evaluate_shadow as fast_rise_shadow_evaluate
+                        fast_rise_shadow_evaluate(
+                            eval_df, self._app_state.repo.store.data_dir, now=cn_now(),
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        logger.debug("速涨影子50s评估失败 (不影响实盘): %s", e)
                 if rule_events:
                     rule_events = self._format_extension_notifications(rule_events)
                     # 落盘到 alerts.jsonl

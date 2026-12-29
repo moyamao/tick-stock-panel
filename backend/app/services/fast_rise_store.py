@@ -12,6 +12,12 @@
 - change_pct: 当日涨跌幅, **百分点** (5.12 = +5.12%)。注意 A 股 fast_rise.py 内部
   用比例 (0.0512), 写入时统一 ×100 归一为百分点, 与港股/美股对齐;
 - amount: 当日累计成交额, 当地货币 (currency 列标明 CNY/HKD/USD);
+- window_seconds: 信号窗口长度 (实盘 60 / 影子 36);
+- mkt_cap: 触发时总市值 (信号价×总股本, 当地货币); 缺股本/价格时为 NULL;
+- window_amount: 与涨幅同一窗口的成交额增量 (现累计成交额 - 窗口起点桶累计成交额);
+- amount_to_cap: window_amount / mkt_cap 比例 (0.003 = 0.3%), 用于研究成交额强度与后续收益;
+- layer: 层级 trade=交易层(≥2%，面板展示/推送执行桥) / observe=观察层(1%~2%，仅记录)；
+  2026-12-29 起港美股分两层入库，旧行按 window_ret>=2% 回填 trade 其余 observe；
 - A 股独有的板块分级字段 (sector_name / tier / sector_rapid_count / sector_window_ret
   / sector_day_pct / sector_median / intraday_only) 对港股/美股为 NULL。
 
@@ -65,6 +71,11 @@ CREATE TABLE IF NOT EXISTS {TABLE} (
   day_kind VARCHAR(16) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT '强势延续/超跌反弹',
   tags VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NOT NULL DEFAULT '' COMMENT '标签, 逗号分隔',
   window_minutes TINYINT UNSIGNED NOT NULL DEFAULT 1,
+  window_seconds SMALLINT UNSIGNED NULL COMMENT '窗口长度 秒 (实盘60/影子36)',
+  mkt_cap DECIMAL(20,2) NULL COMMENT '触发时总市值 (当地货币)',
+  window_amount DECIMAL(20,2) NULL COMMENT '窗口内成交额增量 (当地货币)',
+  amount_to_cap DECIMAL(12,8) NULL COMMENT '窗口成交额 / 总市值 (比例, 0.003=0.3%)',
+  layer VARCHAR(12) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL COMMENT '层级 trade=交易层(展示/推送) / observe=观察层(仅记录)',
   candidate_rank TINYINT UNSIGNED NULL COMMENT '同一轮推送内的排名 (1=最强)',
   sector_name VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL COMMENT 'A股: 同花顺概念',
   tier VARCHAR(8) CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci NULL COMMENT 'A股: 分级 强+/强/普通',
@@ -86,11 +97,46 @@ _COLS = (
     "change_pct", "amount", "amount_rank", "currency", "day_kind", "tags", "window_minutes",
     "candidate_rank", "sector_name", "tier", "sector_rapid_count",
     "sector_window_ret", "sector_day_pct", "sector_median", "intraday_only",
+    "window_seconds", "mkt_cap", "window_amount", "amount_to_cap", "layer",
 )
 # 旧表补列 (CREATE TABLE IF NOT EXISTS 不会给已存在的表加列)
-_ALTER_AMOUNT_RANK = (
-    f"ALTER TABLE {TABLE} ADD COLUMN amount_rank SMALLINT UNSIGNED NULL "
-    "COMMENT '触发时当日累计成交额全市场排名 (1=最大)' AFTER amount"
+_ALTERS = (
+    (
+        "amount_rank",
+        f"ALTER TABLE {TABLE} ADD COLUMN amount_rank SMALLINT UNSIGNED NULL "
+        "COMMENT '触发时当日累计成交额全市场排名 (1=最大)' AFTER amount",
+    ),
+    (
+        "window_seconds",
+        f"ALTER TABLE {TABLE} ADD COLUMN window_seconds SMALLINT UNSIGNED NULL "
+        "COMMENT '窗口长度 秒 (实盘60/影子36)' AFTER window_minutes",
+    ),
+    (
+        "mkt_cap",
+        f"ALTER TABLE {TABLE} ADD COLUMN mkt_cap DECIMAL(20,2) NULL "
+        "COMMENT '触发时总市值 (当地货币)' AFTER window_seconds",
+    ),
+    (
+        "window_amount",
+        f"ALTER TABLE {TABLE} ADD COLUMN window_amount DECIMAL(20,2) NULL "
+        "COMMENT '窗口内成交额增量 (当地货币)' AFTER mkt_cap",
+    ),
+    (
+        "amount_to_cap",
+        f"ALTER TABLE {TABLE} ADD COLUMN amount_to_cap DECIMAL(12,8) NULL "
+        "COMMENT '窗口成交额 / 总市值 (比例, 0.003=0.3%)' AFTER window_amount",
+    ),
+    (
+        "layer",
+        f"ALTER TABLE {TABLE} ADD COLUMN layer VARCHAR(12) NULL "
+        "COMMENT '层级 trade=交易层(展示/推送) / observe=观察层(仅记录)' AFTER amount_to_cap",
+    ),
+)
+# 新增 layer 列后回填旧行: 窗口涨幅 >=2% 归交易层, 其余归观察层 (旧口径只有 >=2% 才推,
+# 12-28~12-29 把 1% 也混进了 events; 按窗口涨幅切分与业务语义一致)
+_BACKFILL_LAYER_SQL = (
+    f"UPDATE {TABLE} SET layer = CASE WHEN window_ret >= 0.02 THEN 'trade' ELSE 'observe' END "
+    "WHERE layer IS NULL"
 )
 _INSERT_SQL = (
     f"INSERT INTO {TABLE} ({', '.join(_COLS)}) "
@@ -102,7 +148,12 @@ _INSERT_SQL = (
     "candidate_rank=VALUES(candidate_rank), sector_name=VALUES(sector_name), "
     "tier=VALUES(tier), sector_rapid_count=VALUES(sector_rapid_count), "
     "sector_window_ret=VALUES(sector_window_ret), sector_day_pct=VALUES(sector_day_pct), "
-    "sector_median=VALUES(sector_median), intraday_only=VALUES(intraday_only)"
+    "sector_median=VALUES(sector_median), intraday_only=VALUES(intraday_only), "
+    "window_seconds=COALESCE(VALUES(window_seconds), window_seconds), "
+    "mkt_cap=COALESCE(VALUES(mkt_cap), mkt_cap), "
+    "window_amount=COALESCE(VALUES(window_amount), window_amount), "
+    "amount_to_cap=COALESCE(VALUES(amount_to_cap), amount_to_cap), "
+    "layer=COALESCE(VALUES(layer), layer)"
 )
 
 
@@ -140,9 +191,12 @@ def _connect():
     try:
         with conn.cursor() as cur:
             cur.execute(_DDL)
-            cur.execute(f"SHOW COLUMNS FROM {TABLE} LIKE 'amount_rank'")
-            if cur.fetchone() is None:
-                cur.execute(_ALTER_AMOUNT_RANK)
+            for col, sql in _ALTERS:
+                cur.execute(f"SHOW COLUMNS FROM {TABLE} LIKE '{col}'")
+                if cur.fetchone() is None:
+                    cur.execute(sql)
+                    if col == "layer":
+                        cur.execute(_BACKFILL_LAYER_SQL)
     except Exception as exc:  # noqa: BLE001
         with contextlib.suppress(Exception):
             conn.close()
@@ -206,6 +260,27 @@ def _build_rows(
             rank = round_seen[sec]
         sector_rapid = ev.get("sector_rapid_count")
         intraday = ev.get("intraday_only")
+        ws_raw = ev.get("window_seconds")
+        if ws_raw is None:
+            wm_raw = ev.get("window_minutes")
+            ws = int(_num(wm_raw, 1.0) * 60) if wm_raw is not None else None
+        else:
+            ws = int(_num(ws_raw, 0.0)) or None
+        mkt_cap = _opt_num(ev.get("mkt_cap"))
+        if mkt_cap is not None and mkt_cap <= 0:
+            mkt_cap = None
+        win_amt = _opt_num(ev.get("window_amount"))
+        if win_amt is not None and win_amt < 0:
+            win_amt = None
+        atc = _opt_num(ev.get("amount_to_cap"))
+        if atc is not None and atc < 0:
+            atc = None
+        layer_raw = str(ev.get("layer") or "").strip().lower()
+        if layer_raw in ("trade", "observe"):
+            layer = layer_raw
+        else:
+            # 旧事件无 layer: 按窗口涨幅切分 (>=2% 交易层, 否则观察层)
+            layer = "trade" if _num(ev.get("window_ret"), 0.0) >= 0.02 else "observe"
         rows.append((
             market,
             trade_date,
@@ -229,6 +304,11 @@ def _build_rows(
             _opt_num(ev.get("sector_day_pct")),
             _opt_num(ev.get("sector_median")),
             (1 if intraday else 0) if intraday is not None else None,
+            ws,
+            round(mkt_cap, 2) if mkt_cap is not None else None,
+            round(win_amt, 2) if win_amt is not None else None,
+            round(atc, 8) if atc is not None else None,
+            layer,
         ))
     return rows
 

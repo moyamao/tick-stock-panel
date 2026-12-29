@@ -277,3 +277,79 @@ def test_only_top_tier_concept_pushed(tmp_path: Path) -> None:
     ev = m.evaluate(snap(burst), now=DAY + timedelta(minutes=4))
     assert len(ev) == 2
     assert {e["sector_name"] for e in ev} == {"强板块"}
+
+
+def test_records_all_two_pct_candidates_beyond_top2_and_cooldown(tmp_path: Path) -> None:
+    """全量记录：>=2% 的候选全部进 records（不只推送 Top2），同票 60s 内不重复记。"""
+    m = _monitor(tmp_path)
+    _feed(m, 3, _flat())
+    burst = _burst(_flat(), {
+        SYMBOLS[0]: 10.4,    # +4.0%
+        SYMBOLS[1]: 10.35,   # +3.5%
+        SYMBOLS[2]: 10.25,   # +2.5%
+        SYMBOLS[3]: 10.12,   # +1.2% 不达标
+    })
+    ev = m.evaluate(_snap(burst), now=DAY + timedelta(minutes=4))
+    assert len(ev) == 2
+    records = m.pop_records()
+    assert [r["symbol"] for r in records] == [SYMBOLS[0], SYMBOLS[1], SYMBOLS[2]]
+    assert all(ev[i] is records[i] for i in range(2))     # 推送事件复用记录对象
+    assert all(r["window_ret"] >= 0.02 for r in records)
+    assert all(r["window_seconds"] == 60 for r in records)
+    assert records[0]["sector_name"] == "AI算力"           # 推送票带上板块信息
+    assert records[2]["candidate_rank"] == 0              # 未推送 -> 落库 NULL
+    assert m.pop_records() == []
+    # 10 秒后同价：60s 记录冷却内不重复记
+    m.evaluate(_snap(burst), now=DAY + timedelta(minutes=4, seconds=10))
+    assert m.pop_records() == []
+
+
+def test_records_include_non_concept_stock_and_exclude_crash_rebound(tmp_path: Path) -> None:
+    """全市场口径：不在概念表里的 >=2% 票也记录；当日 <=-6% 的崩盘反抽不记录。"""
+    extra = "300001.SZ"   # 不在 AI算力 概念表里
+    crash = "300002.SZ"   # 当日 -10% 反抽，应被 MIN_DAY_PCT 过滤
+    base = _snap(_flat())
+    base = pl.concat([
+        base,
+        pl.DataFrame([
+            {"symbol": extra, "name": "票300001", "close": 10.0, "change_pct": 0.0, "amount": 5e8},
+            {"symbol": crash, "name": "票300002", "close": 9.0, "change_pct": -0.10, "amount": 5e8},
+        ]),
+    ])
+    m2 = _monitor(tmp_path / "b")
+    for i in range(4):
+        m2.evaluate(base, now=DAY + timedelta(minutes=i))
+    burst = _snap(_burst(_flat(), {SYMBOLS[0]: 10.4, SYMBOLS[1]: 10.4}))
+    burst = pl.concat([
+        burst,
+        pl.DataFrame([
+            {"symbol": extra, "name": "票300001", "close": 10.3, "change_pct": 0.03, "amount": 5e8},
+            {"symbol": crash, "name": "票300002", "close": 9.25, "change_pct": -0.075, "amount": 5e8},
+        ]),
+    ])
+    m2.evaluate(burst, now=DAY + timedelta(minutes=4))
+    recs = m2.pop_records()
+    syms = [r["symbol"] for r in recs]
+    assert extra in syms
+    assert crash not in syms
+    assert all(r["window_ret"] >= 0.02 for r in recs)
+
+
+def test_queue_records_flushes_batch_to_store(monkeypatch) -> None:
+    """满 200 条立即批量写库（market=cn, currency=CNY），写成功后清空缓冲。"""
+    calls: list[tuple] = []
+
+    def fake_save(market, day, events, *, currency=""):
+        calls.append((market, day, len(events), currency))
+        return True
+
+    from app.services import fast_rise_store
+
+    monkeypatch.setattr(fast_rise_store, "save_events", fake_save)
+    monkeypatch.setattr(fast_rise, "_record_buf", [])
+    monkeypatch.setattr(fast_rise, "_record_buf_day", "")
+    monkeypatch.setattr(fast_rise, "_record_buf_at", 0.0)
+    recs = [{"symbol": f"{i:06d}.SZ", "ts": 1} for i in range(200)]
+    fast_rise._queue_records(recs, DAY)
+    assert calls == [("cn", "2026-12-04", 200, "CNY")]
+    assert fast_rise._record_buf == []

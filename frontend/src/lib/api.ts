@@ -3723,7 +3723,10 @@ export interface HkFastRiseStatus {
   session_active: boolean
   poll_seconds: number
   window_minutes: number
+  /** 交易层门槛（%）：只有达到该 1 分钟涨幅才在面板展示并推送执行桥 */
   min_rise_pct: number
+  /** 观察层门槛（%）：≥该值但未达交易层只入库不展示 */
+  observe_min_rise_pct?: number
   min_day_pct: number
   min_amount: number
   min_price: number

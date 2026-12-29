@@ -182,3 +182,21 @@ def test_backfill_state_file_is_idempotent_and_ignores_missing(monkeypatch):
             "date": "2026-12-18", "events": [{"ts": 1797570913000, "symbol": "03625"}],
         }), encoding="utf-8")
         assert store.backfill_state_file("hk", p, "HKD") == 0
+
+
+def test_layer_column_and_inference():
+    """layer 列: 显式传入优先；旧事件缺失时按 window_ret >=2% 推断 trade / observe。"""
+    assert "layer" in store._COLS
+    assert "layer VARCHAR(12)" in store._DDL
+    assert any(col == "layer" for col, _ in store._ALTERS)
+    assert "SET layer = CASE WHEN window_ret >= 0.02 THEN 'trade' ELSE 'observe' END" in store._BACKFILL_LAYER_SQL
+    evs = [
+        {"ts": 1797570913000, "symbol": "03625", "price": 1.0, "window_ret": 0.012},
+        {"ts": 1797570913001, "symbol": "01952", "price": 1.0, "window_ret": 0.021},
+        {"ts": 1797570913002, "symbol": "01333", "price": 1.0, "window_ret": 0.012,
+         "layer": "trade"},
+    ]
+    rows = [dict(zip(store._COLS, r, strict=False)) for r in
+            store._build_rows("hk", "2026-12-18", evs, currency="HKD")]
+    assert [r["layer"] for r in rows] == ["observe", "trade", "trade"]
+    assert "layer=COALESCE(VALUES(layer), layer)" in store._INSERT_SQL

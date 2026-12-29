@@ -113,6 +113,7 @@ def test_slow_steady_rise_repushes_only_on_3min_interval(state_path):
     for s in range(0, 241, 10):
         price = 10.0 * math.exp(0.02 * s / 60.0)
         events += mon.evaluate([_row("AAA", price)], now=t0 + timedelta(seconds=s))
+    # 交易层阈值 2%: 10:00:50 窗口仅 +1.68% 不推; 10:01:00 达 2% 首次推, 之后 3 分钟一次
     assert [e["time"] for e in events] == ["10:01:00", "10:04:00"]
     assert mon.status()["count"] == 2
 
@@ -136,7 +137,8 @@ def test_session_boundaries_skip_open_first_minute_and_weekend(state_path):
     assert fr._session_key(_at(16, 1, 0)) is None
 
 
-def test_day_limit_blocks_further_events(state_path):
+def test_day_limit_blocks_further_events(state_path, monkeypatch):
+    monkeypatch.setattr(fr, "PUSH_QUOTA_ENABLED", True)   # 恢复配额开关验证旧上限逻辑
     mon = UsFastRiseMonitor(state_path=state_path)
     state_path.write_text(json.dumps({
         "date": "2026-12-18", "symbols": {}, "count": fr.MAX_PUSH_PER_DAY,
@@ -163,6 +165,7 @@ def test_status_persists_events_across_instances(state_path):
     assert st["session_active"] is True
     assert st["scope"] == "market"
     assert st["min_rise_pct"] == 2.0
+    assert st["observe_min_rise_pct"] == 1.0
     assert st["min_amount"] == 5e6
     assert st["top_turnover_n"] == fr.TOP_TURNOVER_N == 800
     assert st["events"][0]["symbol"] == "NVDA"
@@ -253,6 +256,7 @@ def test_market_cap_gate_filters_micro_caps(state_path, monkeypatch):
 
 def test_30min_quota_strict_cap_no_overflow(state_path, monkeypatch):
     """任意 30 分钟最多 N 条: 配额只剩 1 个名额时, 一轮 2 只候选也只能推 1 条, 不溢出。"""
+    monkeypatch.setattr(fr, "PUSH_QUOTA_ENABLED", True)   # 配额默认已关闭, 这里显式开启验证上限逻辑
     monkeypatch.setattr(fr, "TOP_TURNOVER_N", 10)
     monkeypatch.setattr(fr, "MAX_PUSH_PER_30MIN", 8)  # 用小配额验严格上限逻辑
     now = _at(10, 1, 0)
@@ -274,12 +278,14 @@ def test_30min_quota_strict_cap_no_overflow(state_path, monkeypatch):
 
 
 def test_30min_quota_raised_to_15():
-    """港股/美股 30 分钟滚动配额放宽到 15 条 (A 股仍 8 条)。"""
+    """30 分钟滚动配额常量保留为 15，但 2026-12-28 起配额总开关关闭。"""
     assert fr.MAX_PUSH_PER_30MIN == 15
+    assert fr.PUSH_QUOTA_ENABLED is False
 
 
 def test_open_5min_does_not_consume_30min_quota(state_path, monkeypatch):
     """开盘 5 分钟 (09:31-09:36) 内的推送不写入 times, 不占 30 分钟滚动配额。"""
+    monkeypatch.setattr(fr, "PUSH_QUOTA_ENABLED", True)   # 配额默认已关闭, 这里显式开启验证旧逻辑
     monkeypatch.setattr(fr, "TOP_TURNOVER_N", 10)
     monkeypatch.setattr(fr, "MAX_PUSH_PER_30MIN", 1)  # 配额压成 1 条, 便于观察
     assert fr.in_open_exempt(_at(9, 31, 0)) is True
@@ -303,3 +309,70 @@ def test_open_5min_does_not_consume_30min_quota(state_path, monkeypatch):
     state = json.loads(state_path.read_text(encoding="utf-8"))
     assert len(state["times"]) == 1  # 开盘内 AAA/BBB 不占配额, 只有开盘后的 CCC 写入
     assert state["count"] == 3
+
+
+def test_one_pct_observe_layer_records_only_and_two_pct_emits(state_path):
+    assert fr.OBSERVE_MIN_RISE == 0.01 and fr.MIN_RISE == 0.02
+    mon = UsFastRiseMonitor(state_path=state_path)
+    assert mon.evaluate([_row("AAA", 100.0), _row("BBB", 100.0)], now=_at(10, 0, 0)) == []
+    events = mon.evaluate(
+        [_row("AAA", 101.1), _row("BBB", 103.0)], now=_at(10, 1, 0),
+    )
+    assert [e["symbol"] for e in events] == ["BBB"]  # 只有 +3% 交易层展示/推送
+    assert events[0]["layer"] == "trade"
+    records = mon.pop_records()
+    assert [(r["symbol"], r["layer"]) for r in records] == [("BBB", "trade"), ("AAA", "observe")]
+    st = mon.status()
+    assert st["min_rise_pct"] == 2.0 and st["observe_min_rise_pct"] == 1.0
+
+
+def test_quota_disabled_keeps_top2_push_but_records_all(state_path):
+    """数量配额取消: 全天/30分钟/单票次数不再拦；每轮仍只推前 2，其余全部记录。"""
+    assert fr.PUSH_QUOTA_ENABLED is False
+    mon = UsFastRiseMonitor(state_path=state_path)
+    names = ("AAA", "BBB", "CCC", "DDD")
+    base = [_row(n, 100.0) for n in names]
+    assert mon.evaluate(base, now=_at(10, 0, 0)) == []
+    moved = [
+        _row("AAA", 101.2),
+        _row("BBB", 102.5),
+        _row("CCC", 104.0),
+        _row("DDD", 101.5),
+    ]
+    events = mon.evaluate(moved, now=_at(10, 1, 0))
+    assert [e["symbol"] for e in events] == ["CCC", "BBB"]   # 交易层只推 Top2
+    records = mon.pop_records()
+    assert [e["symbol"] for e in records] == ["CCC", "BBB", "DDD", "AAA"]  # 其余照记
+    assert [e["layer"] for e in records] == ["trade", "trade", "observe", "observe"]
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state["count"] = 999
+    state["times"] = [int(_at(10, 0, 30).timestamp())] * 50
+    state["symbols"] = {}   # 清掉落盘的冷却状态，只看 count/times 是否还拦
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    mon._record_last.clear()   # 同时清内存里的 60s 记录冷却，便于观察本轮
+    ev2 = mon.evaluate(moved, now=_at(10, 1, 5))
+    assert [e["symbol"] for e in ev2] == ["CCC", "BBB"]
+    assert len(mon.pop_records()) == 4
+    # 10 秒后同价：CCC/BBB 在 60s 推送冷却内不重复；观察层 DDD/AAA 永不推
+    ev3 = mon.evaluate(moved, now=_at(10, 1, 15))
+    assert ev3 == []
+
+
+def test_observe_layer_never_emits_and_legacy_state_filtered(state_path):
+    mon = UsFastRiseMonitor(state_path=state_path)
+    assert mon.evaluate([_row("AAA", 100.0)], now=_at(10, 0, 0)) == []
+    assert mon.evaluate([_row("AAA", 101.5)], now=_at(10, 1, 0)) == []  # +1.5% 观察层
+    recs = mon.pop_records()
+    assert [(r["symbol"], r["layer"]) for r in recs] == [("AAA", "observe")]
+    legacy = {
+        "date": "2026-12-18", "symbols": {"AAA": {"n": 1, "last_ts": 1, "last_ret": 0.012}},
+        "count": 2, "times": [],
+        "events": [
+            {"ts": 1, "time": "10:00:01", "symbol": "AAA", "name": "A", "price": 10.1,
+             "window_ret": 0.012, "change_pct": 1.0, "amount": 5e7, "day_kind": "强势延续",
+             "tags": [], "window_minutes": 1},
+        ],
+    }
+    state_path.write_text(json.dumps(legacy), encoding="utf-8")
+    st = UsFastRiseMonitor(state_path=state_path).status()
+    assert st["events"] == [] and st["count"] == 0
